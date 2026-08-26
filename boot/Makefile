@@ -40,12 +40,12 @@ NASM          := nasm
 # -----------------------------------------------------------------------------
 .PHONY: check
 check:
-        @which $(CC)      >/dev/null || (echo "ERROR: gcc tidak ditemukan"; exit 1)
-        @which $(LD)      >/dev/null || (echo "ERROR: ld tidak ditemukan"; exit 1)
-        @which $(OBJCOPY) >/dev/null || (echo "ERROR: objcopy tidak ditemukan"; exit 1)
-        @which $(NASM)    >/dev/null || (echo "ERROR: nasm tidak ditemukan (install nasm)"; exit 1)
-        @which xorriso    >/dev/null || (echo "ERROR: xorriso tidak ditemukan (install xorriso)"; exit 1)
-        @echo "Cek toolchain: OK"
+	@which $(CC)      >/dev/null || (echo "ERROR: gcc tidak ditemukan"; exit 1)
+	@which $(LD)      >/dev/null || (echo "ERROR: ld tidak ditemukan"; exit 1)
+	@which $(OBJCOPY) >/dev/null || (echo "ERROR: objcopy tidak ditemukan"; exit 1)
+	@which $(NASM)    >/dev/null || (echo "ERROR: nasm tidak ditemukan (install nasm)"; exit 1)
+	@which xorriso    >/dev/null || (echo "ERROR: xorriso tidak ditemukan (install xorriso)"; exit 1)
+	@echo "Cek toolchain: OK"
 
 # Cari file OVMF secara otomatis
 OVMF_PATH := $(shell find /usr/share -name "OVMF_CODE.fd" 2>/dev/null | head -1)
@@ -109,16 +109,16 @@ NASMFLAGS     := -f elf64 -g -F dwarf
 # -----------------------------------------------------------------------------
 .PHONY: all
 all: check prepare build-bootloader build-kernel create-iso
-        @echo "================================================="
-        @echo "TRINITY-X berhasil dibangun! Jalankan 'make run'."
-        @echo "================================================="
+	@echo "================================================="
+	@echo "TRINITY-X berhasil dibangun! Jalankan 'make run'."
+	@echo "================================================="
 
 # -----------------------------------------------------------------------------
 # 5.  PERSIAPAN DIREKTORI
 # -----------------------------------------------------------------------------
 .PHONY: prepare
 prepare:
-        @mkdir -p $(BUILD_DIR) $(ISO_DIR) $(EFI_DIR) $(BIOS_DIR) $(KERNEL_BUILD) $(BOOT_BUILD)
+	@mkdir -p $(BUILD_DIR) $(ISO_DIR) $(EFI_DIR) $(BIOS_DIR) $(KERNEL_BUILD) $(BOOT_BUILD)
 
 # -----------------------------------------------------------------------------
 # 6.  MEMBANGUN BOOTLOADER (UEFI + BIOS)
@@ -130,24 +130,24 @@ MBR_BIN         := $(BIOS_DIR)/mbr.bin
 
 # 6a. UEFI bootloader
 $(BOOT_BUILD)/crt0-efi-x86_64.o: uefi/crt0-efi-x86_64.S
-        $(AS) $(ASFLAGS) $< -o $@
+	$(AS) $(ASFLAGS) $< -o $@
 
 $(BOOT_BUILD)/main.o: uefi/main.c
-        $(CC) $(CFLAGS_UEFI) -c $< -o $@
+	$(CC) $(CFLAGS_UEFI) -c $< -o $@
 
 $(BOOTLOADER_SO): $(BOOTLOADER_OBJS)
-        $(LD) $(LDFLAGS_UEFI) $^ $(LIBS_UEFI) -o $@
+	$(LD) $(LDFLAGS_UEFI) $^ $(LIBS_UEFI) -o $@
 
 $(BOOTLOADER_EFI): $(BOOTLOADER_SO)
-        $(OBJCOPY) -j .text -j .sdata -j .data -j .dynamic -j .dynsym \
+	$(OBJCOPY) -j .text -j .sdata -j .data -j .dynamic -j .dynsym \
                    -j .rel -j .rela -j .reloc --target=efi-app-x86_64 $< $@
 
 # 6b. BIOS MBR
 $(BOOT_BUILD)/boot.o: bios/boot.S
-        $(AS) -c $< -o $@
+	$(AS) -c $< -o $@
 
 $(MBR_BIN): $(BOOT_BUILD)/boot.o
-        $(LD) -Ttext 0x7C00 --oformat binary $< -o $@
+	$(LD) -Ttext 0x7C00 --oformat binary $< -o $@
 
 .PHONY: build-bootloader
 build-bootloader: $(BOOTLOADER_EFI) $(MBR_BIN)
@@ -172,22 +172,22 @@ KERNEL_ELF      := $(KERNEL_BUILD)/kernel.elf
 
 # Aturan kompilasi C (dengan dependency otomatis)
 $(KERNEL_BUILD)/%.o: $(KERNEL_SRC_DIR)/%.c
-        @mkdir -p $(dir $@)
-        $(CC) $(CFLAGS_KERNEL) -c $< -o $@
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS_KERNEL) -c $< -o $@
 
 # Aturan kompilasi assembler (preprocessed, .S)
 $(KERNEL_BUILD)/%.o: $(KERNEL_SRC_DIR)/%.S
-        @mkdir -p $(dir $@)
-        $(AS) -c $< -o $@
+	@mkdir -p $(dir $@)
+	$(AS) -c $< -o $@
 
 # Aturan kompilasi assembly murni (.asm) dengan NASM
 $(KERNEL_BUILD)/%.o: $(KERNEL_SRC_DIR)/%.asm
-        @mkdir -p $(dir $@)
-        $(NASM) $(NASMFLAGS) $< -o $@
+	@mkdir -p $(dir $@)
+	$(NASM) $(NASMFLAGS) $< -o $@
 
 # Link kernel
 $(KERNEL_ELF): $(KERNEL_OBJS)
-        $(LD) $(LDFLAGS_KERNEL) $^ -o $@
+	$(LD) $(LDFLAGS_KERNEL) $^ -o $@
 
 # Sertakan file dependency (.d) yang dihasilkan oleh -MMD -MP (hanya untuk C)
 -include $(KERNEL_C_OBJS:.o=.d)
@@ -202,8 +202,8 @@ ISO_FILE := $(BUILD_DIR)/trinityx.iso
 
 # Salin kernel ke dalam ISO
 $(ISO_DIR)/boot/kernel.elf: $(KERNEL_ELF)
-        @mkdir -p $(dir $@)
-        cp $< $@
+	@mkdir -p $(dir $@)
+	cp $< $@
 
 # Buat ISO dengan xorriso (menggunakan isohdpfx yang ditemukan)
 #
@@ -219,7 +219,7 @@ $(ISO_DIR)/boot/kernel.elf: $(KERNEL_ELF)
 # sebagai entri BIOS primer (no-emulation, memuat boot.S di 0x7C00), baru
 # kemudian -eltorito-alt-boot mendaftarkan BOOTX64.EFI sebagai entri UEFI.
 $(ISO_FILE): $(BOOTLOADER_EFI) $(MBR_BIN) $(ISO_DIR)/boot/kernel.elf
-        xorriso -as mkisofs \
+	xorriso -as mkisofs \
                 -isohybrid-mbr $(ISOHDPFX) \
                 -b boot/mbr.bin -no-emul-boot -boot-load-size 4 -boot-info-table \
                 -eltorito-alt-boot -e EFI/BOOT/BOOTX64.EFI -no-emul-boot \
@@ -234,12 +234,12 @@ create-iso: $(ISO_FILE)
 # -----------------------------------------------------------------------------
 .PHONY: run
 run: $(ISO_FILE)
-        @if [ ! -f "$(OVMF_PATH)" ]; then \
+	@if [ ! -f "$(OVMF_PATH)" ]; then \
                 echo "ERROR: File OVMF tidak ditemukan di $(OVMF_PATH)."; \
                 echo "Coba install ovmf atau atur variabel OVMF_PATH."; \
                 exit 1; \
         fi
-        qemu-system-x86_64 \
+	qemu-system-x86_64 \
                 -bios $(OVMF_PATH) \
                 -cdrom $(ISO_FILE) \
                 -m 2G \
@@ -250,11 +250,11 @@ run: $(ISO_FILE)
 # -----------------------------------------------------------------------------
 .PHONY: debug
 debug: $(ISO_FILE)
-        @if [ ! -f "$(OVMF_PATH)" ]; then \
+	@if [ ! -f "$(OVMF_PATH)" ]; then \
                 echo "ERROR: File OVMF tidak ditemukan di $(OVMF_PATH)."; \
                 exit 1; \
         fi
-        qemu-system-x86_64 \
+	qemu-system-x86_64 \
                 -s -S \
                 -bios $(OVMF_PATH) \
                 -cdrom $(ISO_FILE) \
@@ -272,12 +272,12 @@ iso: $(ISO_FILE)
 # -----------------------------------------------------------------------------
 .PHONY: clean
 clean:
-        rm -rf $(BUILD_DIR)
-        rm -f compile_commands.json
+	rm -rf $(BUILD_DIR)
+	rm -f compile_commands.json
 
 # -----------------------------------------------------------------------------
 # 13. LAPORAN (opsional)
 # -----------------------------------------------------------------------------
 .PHONY: report
 report:
-        @echo "Kompilasi berhasil. File ISO: $(ISO_FILE)"
+	@echo "Kompilasi berhasil. File ISO: $(ISO_FILE)"

@@ -49,17 +49,29 @@ extern void load_idt(idtr_t* idtr);
  * tanpa recovery handler dianggap fatal.
  * ========================================================================= */
 
-/* Helper: dump frame info ke serial untuk semua exception handlers */
+/* Helper: dump frame info ke serial untuk semua exception handlers
+ *
+ * Layout frame yang di-push CPU (verifikasi lewat disassembly GCC):
+ *   - Handler 2 argumen (has_err=1): frame[0]=error code, frame[1]=RIP,
+ *     frame[2]=CS, frame[3]=RFLAGS, frame[4]=RSP, frame[5]=SS
+ *   - Handler 1 argumen (has_err=0): frame[0]=RIP, frame[1]=CS,
+ *     frame[2]=RFLAGS, frame[3]=RSP, frame[4]=SS
+ * RSP/SS hanya dipush CPU jika terjadi privilege change (ring3->ring0);
+ * untuk exception di kernel mode nilainya best-effort (diabaikan). */
 static void dump_exception_frame(const char *name, uint64_t *f, int has_err, uint64_t err) {
     serial_puts("EXCEPTION: "); serial_puts(name);
     if (has_err) { serial_puts(" err="); serial_put_uint64(err); }
     if (f) {
-        serial_puts(" rip="); serial_put_uint64(f[0]);
-        serial_puts(" cs=");  serial_put_uint64(f[1]);
-        serial_puts(" rflags="); serial_put_uint64(f[2]);
-        /* f[3]=rsp, f[4]=ss hanya valid jika privilege change terjadi */
-        serial_puts(" rsp="); serial_put_uint64(f[3]);
-        serial_puts(" ss=");  serial_put_uint64(f[4]);
+        uint64_t rip    = has_err ? f[1] : f[0];
+        uint64_t cs     = has_err ? f[2] : f[1];
+        uint64_t rflags = has_err ? f[3] : f[2];
+        uint64_t rsp    = has_err ? f[4] : f[3];
+        uint64_t ss     = has_err ? f[5] : f[4];
+        serial_puts(" rip="); serial_put_uint64(rip);
+        serial_puts(" cs=");  serial_put_uint64(cs);
+        serial_puts(" rflags="); serial_put_uint64(rflags);
+        serial_puts(" rsp="); serial_put_uint64(rsp);
+        serial_puts(" ss=");  serial_put_uint64(ss);
     }
     serial_puts("\n");
     __asm__ __volatile__("cli; hlt");
@@ -134,10 +146,16 @@ __attribute__((interrupt)) void general_protection_handler(void* frame, uint64_t
 
 /* page_fault_handler (vector 14) ada di kernel/memory/page_fault.c */
 
-/* Vector 16: x87 FPU Error (#MF) */
-__attribute__((interrupt)) void fpu_error_handler(void* frame, uint64_t error_code) {
+/* Vector 16: x87 FPU Error (#MF)
+ * PERBAIKAN: #MF TIDAK push error code. Sebelumnya handler dideklarasikan
+ * dengan argumen kedua (uint64_t error_code) dan dipasang lewat set_exc_err()
+ * — GCC __attribute__((interrupt)) dengan 2 argumen akan mem-pop 8 byte
+ * "error code" dari stack yang TIDAK pernah dipush CPU, sehingga frame
+ * iretq dibaca dari offset yang salah -> RIP/CS sampah -> crash saat
+ * #MF benar-benar terjadi. Sekarang handler 1 argumen, dipasang via set_exc(). */
+__attribute__((interrupt)) void fpu_error_handler(void* frame) {
     uint64_t *f = (uint64_t*)frame;
-    dump_exception_frame("x87 FPU Error (#MF)", f, 1, error_code);
+    dump_exception_frame("x87 FPU Error (#MF)", f, 0, 0);
 }
 
 /* Vector 17: Alignment Check (#AC) */
@@ -281,7 +299,9 @@ void idt_init(void) {
     set_exc_err(13, (void*)general_protection_handler);
     idt_set_gate(14, (void*)page_fault_handler, 0x8E);
     /* 15: Reserved */
-    set_exc_err(16, (void*)fpu_error_handler);
+    /* #MF (vector 16) TIDAK push error code -> set_exc(), bukan set_exc_err().
+     * Lihat komentar di fpu_error_handler(). */
+    set_exc(16, (void*)fpu_error_handler);
     set_exc_err(17, (void*)alignment_check_handler);
 
     /* B7: #MC (Machine Check) pakai IST3 — hardware error, fatal,
