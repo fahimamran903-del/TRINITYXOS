@@ -15,6 +15,7 @@
 #define USER_CODE_VADDR  0x0000008000000000ULL
 #define USER_DATA_VADDR  0x0000008000001000ULL
 #define USER_STACK_VADDR 0x0000008000002000ULL
+#define USER_DEMO_MSG_LEN 18
 
 extern uint8_t g_user_demo_start[], g_user_demo_end[], g_user_demo_msg[];
 
@@ -44,7 +45,7 @@ void create_ring3_demo(void) {
     memset(code_phys, 0, PAGE_SIZE);
     memcpy(code_phys, g_user_demo_start, (uint64_t)(g_user_demo_end - g_user_demo_start));
     memset(data_phys, 0, PAGE_SIZE);
-    memcpy(data_phys, g_user_demo_msg, 20);
+    memcpy(data_phys, g_user_demo_msg, USER_DEMO_MSG_LEN);
 
     /* G.3 FIX: W^X enforcement
      * Code: R+X (USER, tanpa RW, tanpa NX) — executable, tidak writable

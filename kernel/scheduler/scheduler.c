@@ -5,6 +5,7 @@
 #include "../include/timer.h"
 #include "../include/gdt.h"
 #include "../include/panic.h"
+#include "../include/errno.h"
 #include "../tty/tty.h"
 #include "../shell/shell.h"
 #include "../network/net/net.h"
@@ -55,6 +56,33 @@ static pcb_t* pick_next(void) {
     return NULL;
 }
 
+static pcb_t *find_process_locked(pid_t pid) {
+    for (pcb_t *p = g_process_list_head; p; p = p->next) {
+        if (p->pid == pid) return p;
+    }
+    return NULL;
+}
+
+static void unlink_process_locked(pcb_t *process) {
+    pcb_t *prev = NULL;
+    for (pcb_t *cur = g_process_list_head; cur; cur = cur->next) {
+        if (cur == process) {
+            if (prev) prev->next = cur->next;
+            else g_process_list_head = cur->next;
+            g_process_count--;
+            return;
+        }
+        prev = cur;
+    }
+}
+
+static bool wait_matches(const pcb_t *parent, pid_t child_pid) {
+    return parent->wait_active &&
+           (parent->waiting_for_pid == 0 ||
+            parent->waiting_for_pid == UINT64_MAX ||
+            parent->waiting_for_pid == child_pid);
+}
+
 void schedule(uint64_t* stack_ptr) {
     mutex_lock(&g_process_lock);
 
@@ -91,6 +119,12 @@ void schedule(uint64_t* stack_ptr) {
             g_current_running_process->state = PROC_STATE_DEAD;
             g_current_running_process->zombie_next = g_zombie_list;
             g_zombie_list = g_current_running_process;
+
+            pcb_t *parent = find_process_locked(g_current_running_process->parent_pid);
+            if (parent && parent->state == PROC_STATE_BLOCKED &&
+                wait_matches(parent, g_current_running_process->pid)) {
+                parent->state = PROC_STATE_READY;
+            }
         }
     }
 
@@ -141,35 +175,85 @@ void schedule(uint64_t* stack_ptr) {
     switch_context(new_stack, new_cr3);
 }
 
+int64_t process_wait_prepare(pcb_t *parent, pid_t pid, int *status_out) {
+    if (!parent) return -ECHILD;
+
+    mutex_lock(&g_process_lock);
+
+    pcb_t *zombie_prev = NULL;
+    pcb_t *zombie = g_zombie_list;
+    while (zombie) {
+        if (!zombie->is_thread && zombie->parent_pid == parent->pid &&
+            (pid == 0 || pid == UINT64_MAX || zombie->pid == pid)) {
+            if (zombie_prev) zombie_prev->zombie_next = zombie->zombie_next;
+            else g_zombie_list = zombie->zombie_next;
+            unlink_process_locked(zombie);
+            parent->wait_active = false;
+            parent->waiting_for_pid = 0;
+            if (status_out) *status_out = zombie->exit_code;
+            pid_t child_pid = zombie->pid;
+            mutex_unlock(&g_process_lock);
+            process_release(zombie);
+            return (int64_t)child_pid;
+        }
+        zombie_prev = zombie;
+        zombie = zombie->zombie_next;
+    }
+
+    bool child_exists = false;
+    for (pcb_t *child = g_process_list_head; child; child = child->next) {
+        if (child->parent_pid == parent->pid && !child->is_thread &&
+            (pid == 0 || pid == UINT64_MAX || child->pid == pid)) {
+            child_exists = true;
+            break;
+        }
+    }
+
+    if (!child_exists) {
+        parent->wait_active = false;
+        parent->waiting_for_pid = 0;
+        mutex_unlock(&g_process_lock);
+        return -ECHILD;
+    }
+
+    parent->wait_active = true;
+    parent->waiting_for_pid = pid;
+    parent->state = PROC_STATE_BLOCKED;
+    mutex_unlock(&g_process_lock);
+    return 0;
+}
+
 void scheduler_reap_zombies(void) {
     mutex_lock(&g_process_lock);
+    pcb_t *reap_list = NULL;
+    pcb_t *prev = NULL;
     pcb_t *zombie = g_zombie_list;
-    g_zombie_list = NULL;
-    mutex_unlock(&g_process_lock);
-
     while (zombie) {
         pcb_t *next = zombie->zombie_next;
+        pcb_t *parent = find_process_locked(zombie->parent_pid);
+        bool parent_can_wait = !zombie->is_thread &&
+                               zombie->parent_pid != 0 && parent &&
+                               parent->state != PROC_STATE_DEAD &&
+                               parent->state != PROC_STATE_TERMINATING;
 
-        mutex_lock(&g_process_lock);
-        pcb_t *prev = NULL, *cur = g_process_list_head;
-        while (cur) {
-            if (cur == zombie) {
-                if (prev) prev->next = cur->next; else g_process_list_head = cur->next;
-                g_process_count--;
-                break;
-            }
-            prev = cur; cur = cur->next;
+        if (!parent_can_wait) {
+            if (prev) prev->zombie_next = next;
+            else g_zombie_list = next;
+            unlink_process_locked(zombie);
+            zombie->zombie_next = reap_list;
+            reap_list = zombie;
+        } else {
+            prev = zombie;
         }
-        mutex_unlock(&g_process_lock);
+        zombie = next;
+    }
+    mutex_unlock(&g_process_lock);
 
-        if (zombie->page_table_physical && !zombie->is_thread) {
-            mmu_destroy_address_space(zombie->page_table_physical);
-        }
-        if (zombie->kernel_stack_base) kfree((void*)zombie->kernel_stack_base);
-        object_release(&zombie->obj);
+    zombie = reap_list;
+    while (zombie) {
+        pcb_t *next = zombie->zombie_next;
         serial_puts("[scheduler] reaped PID="); serial_put_uint64(zombie->pid); serial_puts("\n");
-        kfree(zombie);
-
+        process_release(zombie);
         zombie = next;
     }
 }

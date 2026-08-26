@@ -18,6 +18,7 @@
 #define ENOENT       2  /* No such file or directory */
 #define EIO          5  /* I/O error */
 #define EBADF        9  /* Bad file descriptor */
+#define ECHILD      10  /* No child processes */
 #define ENOMEM      12  /* Out of memory */
 #define EBUSY       16  /* Device or resource busy */
 #define EEXIST      17  /* File exists */

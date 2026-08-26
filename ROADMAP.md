@@ -1,6 +1,6 @@
 # TRINITY-X ROADMAP
 
-> **Audit Date**: 2026-08-10
+> **Audit Date**: 2026-08-26
 > **Baseline**: TRINITYXG1 (post G.1 TSS.RSP0 fix)
 > **Auditor**: TRINITY-X Kernel Engineer
 
@@ -19,13 +19,13 @@
 | G.5 Init / Service Manager | **PASS** | Created `kernel/system/trinity_init.c` (PID 1). Production boot path: kernel -> scheduler_init_idle() -> create_trinity_init() -> service_manager_init() -> shell_init(). Shell is no longer de-facto init. |
 | CPU Exception Handling | **PASS** | Expanded from 3 handlers to 16: #DE, #DB, #NMI, #BP, #UD, #NM, #DF, #TS, #NP, #SS, #GP, #PF, #MF, #AC, #MC, #XM, #CP. All produce diagnostic output (RIP, CS, RFLAGS, RSP, SS, error code). |
 | IRQ-safe Locking | **PASS** | `g_pfa_lock` and `g_heap_lock` changed from plain `spin_lock()` to `spin_lock_irqsave()`/`spin_unlock_irqrestore()`. `g_process_lock` was already irqsave-based (mutex_t). |
-| Syscall Foundation | **PARTIAL** | Implemented: exit, write, read, open, close, fork, exec, getpid, brk. Missing: wait (full implementation), mmap, stat, lseek, mkdir, pipe with proper semantics. |
+| Syscall Foundation | **PARTIAL** | Implemented: exit, write, read, open, close, fork, exec, getpid, brk, wait. Missing: mmap, stat, lseek, mkdir, pipe with proper semantics. |
 
 ### COMPLETED
 
 | Subsystem | Status | Notes |
 |-----------|--------|-------|
-| UEFI Bootloader | COMPLETE | FAT32-compatible, loads kernel ELF, passes boot parameters |
+| UEFI Bootloader | COMPLETE | Boots from a FAT32 EFI System Partition image, loads kernel ELF, passes boot parameters |
 | Physical Memory (PMM) | COMPLETE | Bitmap-based, 4KB pages, contiguous multi-page alloc, irqsafe locking |
 | Kernel Heap | COMPLETE | First-fit allocator with split/coalesce, irqsafe, self-tested |
 | Virtual Memory (VMM) | COMPLETE | 4-level paging, per-process address space, W^X, NX, kernel/user isolation |
@@ -33,7 +33,7 @@
 | IDT + Exceptions | COMPLETE | 16 exception handlers + 16 IRQ gates, PIC remap |
 | Process Management | COMPLETE | PCB, kernel+user processes, per-proc fd table, canary, PID tracking |
 | Scheduler | COMPLETE | Priority-aware, preemptive (IRQ0), zombie reaping, idle task |
-| Context Switch | COMPLETE | Assembly (context.asm), ring0/ring3 return paths, GPR save/restore |
+| Context Switch | COMPLETE | Assembly (context.asm), ring0/ring3 return paths, normalized IRQ frames, GPR save/restore |
 | Syscall Interface | COMPLETE | int 0x80, DPL3 gate, dispatch table, user pointer validation |
 | VFS | COMPLETE | Mount table, path resolution (./..), per-proc fd |
 | RAMFS | COMPLETE | In-memory filesystem, self-tested |
@@ -64,7 +64,7 @@
 
 | Subsystem | Status | Notes |
 |-----------|--------|-------|
-| Syscall Completion | IN PROGRESS | wait, mmap, stat, lseek, mkdir, pipe need full implementation |
+| Syscall Completion | IN PROGRESS | mmap, stat, lseek, mkdir, pipe need full implementation |
 
 ### BLOCKED
 
@@ -94,12 +94,12 @@
 
 | Issue | Severity | Status | Notes |
 |-------|----------|--------|-------|
-| No wait() syscall | MEDIUM | OPEN | Parent cannot wait for child exit status |
+| No wait() syscall | MEDIUM | FIXED | Parent can block for a specific/any child, receive exit status, and reap it |
 | No demand paging | MEDIUM | DEFERRED | All user pages pre-allocated at load time |
 | Fork is full-copy (no COW) | MEDIUM | DEFERRED | Expensive for large processes |
-| No brk() implementation | LOW | OPEN | sys_brk returns 0, no heap growth for user |
-| Socket 8KB leak | LOW | OPEN | In socket.c, not yet diagnosed |
-| Lowercase framebuffer rendering | LOW | OPEN | Console only renders uppercase |
+| No brk() implementation | LOW | FIXED | Per-process program break supports page-backed growth and shrinking |
+| Socket 8KB leak | LOW | FIXED | Pair creation rolls back partial allocations; pipes live until both endpoints close |
+| Lowercase framebuffer rendering | LOW | FIXED | Framebuffer font now contains distinct lowercase glyphs |
 | APIC not primary IRQ | LOW | OPEN | PIC still routes IRQs; APIC initialized but unused |
 
 ---
@@ -149,8 +149,8 @@
 ### PHASE 6: Syscall & User/Kernel Boundary — COMPLETE (PARTIAL)
 - int 0x80 syscall interface
 - User pointer validation (access_ok, copy_from_user, copy_to_user)
-- Syscalls: exit, write, read, open, close, fork, exec, getpid, brk
-- Missing: wait, mmap, stat, lseek, mkdir, pipe (full)
+- Syscalls: exit, write, read, open, close, fork, exec, getpid, brk, wait
+- Missing: mmap, stat, lseek, mkdir, pipe (full)
 
 ### PHASE 7: Filesystem / VFS / ELF / Userland — COMPLETE
 - VFS with mount table, path resolution
@@ -199,7 +199,7 @@
 
 ## NEXT PHASE
 
-1. Complete remaining syscalls (wait, mmap, stat, lseek, mkdir, pipe)
+1. Complete remaining syscalls (mmap, stat, lseek, mkdir, pipe)
 2. Implement basic demand paging
 3. Switch from PIC to APIC for IRQ routing (SMP preparation)
 4. Add ASLR for user process loading

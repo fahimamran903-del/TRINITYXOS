@@ -50,7 +50,7 @@ static int64_t sys_write(uint64_t str_ptr, uint64_t len, uint64_t a3) {
     uint64_t copied = copy_from_user(buf, (const void*)str_ptr, to_copy);
     if (copied == 0) return -EINVAL;
 
-    for (uint64_t i = 0; i < copied && buf[i]; i++) {
+    for (uint64_t i = 0; i < copied; i++) {
         serial_putc(buf[i]);
         console_putchar(buf[i]);
     }
@@ -117,8 +117,14 @@ static int64_t sys_fork(process_stack_frame_t *frame) {
     pcb_t *child = process_create(parent->name, parent->pid, (void*)0x1);
     if (!child) return -1;
 
-    mmu_clone_user_space(child->page_table_physical, parent->page_table_physical);
+    if (!mmu_clone_user_space(child->page_table_physical, parent->page_table_physical)) {
+        process_terminate(child->pid);
+        return -ENOMEM;
+    }
+    child->user_brk_base = parent->user_brk_base;
+    child->user_brk = parent->user_brk;
     process_prime_stack_fork_child(child, frame);
+    child->user_stack_top = parent->user_stack_top;
 
     serial_puts("[syscall] SYS_FORK: PID induk="); serial_put_uint64(parent->pid);
     serial_puts(" -> PID anak="); serial_put_uint64(child->pid); serial_puts("\n");
@@ -225,6 +231,8 @@ static int64_t sys_exec(process_stack_frame_t *frame) {
      * balik ke instruksi setelah "int 0x80" punya program lama. */
     frame->rip = entry;
     frame->rsp = user_stack_vaddr + PAGE_SIZE - 16;
+    proc->is_user = true;
+    proc->user_stack_top = frame->rsp;
 
     serial_puts("[syscall] SYS_EXEC: proses PID="); serial_put_uint64(proc->pid);
     serial_puts(" ganti image, entry="); serial_put_uint64(entry); serial_puts("\n");
@@ -242,10 +250,82 @@ static int64_t sys_getpid(uint64_t a1, uint64_t a2, uint64_t a3) {
 /* G.2: sys_brk — ganti user program break. */
 static int64_t sys_brk(uint64_t new_brk, uint64_t a2, uint64_t a3) {
     (void)a2; (void)a3;
-    (void)new_brk;  /* B-LATENT: belum dipakai sampai tracking heap per-proses ada */
-    /* Belum diimplementasikan secara penuh — return 0 untuk kompabilitas.
-     * Implementasi penuh butuh tracking per-proses heap brk. */
-    return 0;
+    pcb_t *proc = get_current_process();
+    if (!proc || !proc->is_user || proc->user_brk_base == 0) return -EINVAL;
+    if (new_brk == 0) return (int64_t)proc->user_brk;
+    if (new_brk < proc->user_brk_base) return -EINVAL;
+
+    uint64_t heap_limit = proc->user_stack_top > PAGE_SIZE
+        ? proc->user_stack_top - PAGE_SIZE
+        : USER_ADDR_MAX;
+    if (new_brk >= heap_limit || new_brk > USER_ADDR_MAX) return -ENOMEM;
+
+    uint64_t old_end = (proc->user_brk + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    uint64_t new_end = (new_brk + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+
+    if (new_end > old_end) {
+        uint64_t mapped_end = old_end;
+        for (uint64_t vaddr = old_end; vaddr < new_end; vaddr += PAGE_SIZE) {
+            if (paging_translate(proc->page_table_physical, vaddr) != 0) {
+                for (uint64_t rollback = old_end; rollback < mapped_end; rollback += PAGE_SIZE) {
+                    uint64_t phys = mmu_unmap_page(proc->page_table_physical, rollback);
+                    if (phys) pfa_free_page((void*)phys);
+                }
+                return -ENOMEM;
+            }
+
+            void *phys = pfa_alloc_page();
+            if (!phys) {
+                for (uint64_t rollback = old_end; rollback < mapped_end; rollback += PAGE_SIZE) {
+                    uint64_t mapped = mmu_unmap_page(proc->page_table_physical, rollback);
+                    if (mapped) pfa_free_page((void*)mapped);
+                }
+                return -ENOMEM;
+            }
+            memset(phys, 0, PAGE_SIZE);
+            if (mmu_map_page(proc->page_table_physical, vaddr, (uint64_t)phys,
+                             PAGE_USER_FLAG | PAGE_RW_FLAG | PAGE_NX_FLAG) != 0) {
+                pfa_free_page(phys);
+                for (uint64_t rollback = old_end; rollback < mapped_end; rollback += PAGE_SIZE) {
+                    uint64_t mapped = mmu_unmap_page(proc->page_table_physical, rollback);
+                    if (mapped) pfa_free_page((void*)mapped);
+                }
+                return -ENOMEM;
+            }
+            mapped_end = vaddr + PAGE_SIZE;
+        }
+    } else if (new_end < old_end) {
+        for (uint64_t vaddr = new_end; vaddr < old_end; vaddr += PAGE_SIZE) {
+            uint64_t phys = mmu_unmap_page(proc->page_table_physical, vaddr);
+            if (phys) pfa_free_page((void*)phys);
+        }
+    }
+
+    proc->user_brk = new_brk;
+    return (int64_t)new_brk;
+}
+
+static int64_t sys_wait(uint64_t pid, uint64_t status_ptr, uint64_t a3) {
+    (void)a3;
+    pcb_t *proc = get_current_process();
+    if (!proc) return -EINVAL;
+    if (status_ptr && !user_access_ok((void*)status_ptr, sizeof(int), true)) {
+        return -EINVAL;
+    }
+
+    while (1) {
+        int status = 0;
+        int64_t result = process_wait_prepare(proc, (pid_t)pid, &status);
+        if (result != 0) {
+            if (result > 0 && status_ptr) {
+                if (copy_to_user((void*)status_ptr, &status, sizeof(status)) != sizeof(status)) {
+                    return -EINVAL;
+                }
+            }
+            return result;
+        }
+        __asm__ __volatile__("int $0x20");
+    }
 }
 
 void syscall_init(void) {
@@ -256,6 +336,7 @@ void syscall_init(void) {
     g_syscall_table[SYS_CLOSE] = sys_close;
     g_syscall_table[SYS_GETPID] = sys_getpid;
     g_syscall_table[SYS_BRK] = sys_brk;
+    g_syscall_table[SYS_WAIT] = sys_wait;
     /* SYS_FORK dan SYS_EXEC sengaja TIDAK dimasukkan ke tabel ini — lihat
      * catatan di atas sys_fork(); keduanya ditangani langsung di
      * syscall_dispatch() karena butuh akses ke process_stack_frame_t. */

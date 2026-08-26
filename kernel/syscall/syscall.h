@@ -12,6 +12,7 @@
 #define SYS_EXEC   7
 #define SYS_GETPID 8
 #define SYS_BRK    9
+#define SYS_WAIT   10
 #define SYSCALL_MAX 16
 
 void syscall_init(void);

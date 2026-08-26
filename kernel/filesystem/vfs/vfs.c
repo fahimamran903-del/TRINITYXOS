@@ -124,7 +124,10 @@ static vfs_node_t *resolve_path_locked(const char *path) {
             while (buf[i] == '/') i++;
             continue;
         }
-        if (comp_len >= VFS_MAX_NAME) return NULL; /* nama komponen kelewat panjang */
+        if (comp_len >= VFS_MAX_NAME) {
+            vfs_release_node(current == start_root ? NULL : current);
+            return NULL;
+        }
 
         char component[VFS_MAX_NAME];
         for (size_t k = 0; k < comp_len; k++) component[k] = buf[start + k];
@@ -133,15 +136,28 @@ static vfs_node_t *resolve_path_locked(const char *path) {
         if (strcmp(component, ".") == 0) {
             /* Tetap di 'current', tidak melakukan apapun. */
         } else if (strcmp(component, "..") == 0) {
-            if (current->parent) current = current->parent;
+            if (current->parent) {
+                vfs_node_t *parent = current->parent;
+                if (current->transient) {
+                    current->owns_parent = false;
+                    vfs_release_node(current);
+                }
+                current = parent;
+            }
             /* Kalau current->parent == NULL (sudah di root), tetap di
              * current — sama seperti "/.." di POSIX tetap "/" . */
         } else {
             if (current->type != VFS_TYPE_DIRECTORY || !current->ops || !current->ops->finddir) {
+                vfs_release_node(current == start_root ? NULL : current);
                 return NULL; /* mencoba masuk ke dalam sesuatu yang bukan direktori */
             }
-            current = current->ops->finddir(current, component);
-            if (!current) return NULL; /* komponen tidak ditemukan */
+            vfs_node_t *next = current->ops->finddir(current, component);
+            if (!next) {
+                vfs_release_node(current == start_root ? NULL : current);
+                return NULL; /* komponen tidak ditemukan */
+            }
+            next->owns_parent = current->transient;
+            current = next;
         }
 
         while (buf[i] == '/') i++; /* lewati '/' sebelum komponen berikutnya */
@@ -155,6 +171,15 @@ vfs_node_t *vfs_resolve_path(const char *path) {
     vfs_node_t *result = resolve_path_locked(path);
     mutex_unlock(&g_vfs_lock);
     return result;
+}
+
+void vfs_release_node(vfs_node_t *node) {
+    while (node && node->transient && node->ops && node->ops->release) {
+        vfs_node_t *owned_parent = node->owns_parent ? node->parent : NULL;
+        node->owns_parent = false;
+        node->ops->release(node);
+        node = owned_parent;
+    }
 }
 
 /*
@@ -209,15 +234,28 @@ int vfs_mkdir(const char *path) {
 
     vfs_node_t *parent = resolve_path_locked(dir_path);
     if (!parent) { mutex_unlock(&g_vfs_lock); return -ENOENT; }
-    if (parent->type != VFS_TYPE_DIRECTORY) { mutex_unlock(&g_vfs_lock); return -ENOTDIR; }
-    if (!parent->ops || !parent->ops->mkdir) { mutex_unlock(&g_vfs_lock); return -ENOSYS; }
-    if (parent->ops->finddir && parent->ops->finddir(parent, leaf)) {
+    if (parent->type != VFS_TYPE_DIRECTORY) {
         mutex_unlock(&g_vfs_lock);
+        vfs_release_node(parent);
+        return -ENOTDIR;
+    }
+    if (!parent->ops || !parent->ops->mkdir) {
+        mutex_unlock(&g_vfs_lock);
+        vfs_release_node(parent);
+        return -ENOSYS;
+    }
+    vfs_node_t *existing = parent->ops->finddir
+        ? parent->ops->finddir(parent, leaf) : NULL;
+    if (existing) {
+        mutex_unlock(&g_vfs_lock);
+        vfs_release_node(existing);
+        vfs_release_node(parent);
         return -EEXIST;
     }
 
     vfs_node_t *created = parent->ops->mkdir(parent, leaf);
     mutex_unlock(&g_vfs_lock);
+    vfs_release_node(parent);
     return created ? 0 : -ENOMEM;
 }
 
@@ -230,15 +268,28 @@ int vfs_create(const char *path) {
 
     vfs_node_t *parent = resolve_path_locked(dir_path);
     if (!parent) { mutex_unlock(&g_vfs_lock); return -ENOENT; }
-    if (parent->type != VFS_TYPE_DIRECTORY) { mutex_unlock(&g_vfs_lock); return -ENOTDIR; }
-    if (!parent->ops || !parent->ops->create) { mutex_unlock(&g_vfs_lock); return -ENOSYS; }
-    if (parent->ops->finddir && parent->ops->finddir(parent, leaf)) {
+    if (parent->type != VFS_TYPE_DIRECTORY) {
         mutex_unlock(&g_vfs_lock);
+        vfs_release_node(parent);
+        return -ENOTDIR;
+    }
+    if (!parent->ops || !parent->ops->create) {
+        mutex_unlock(&g_vfs_lock);
+        vfs_release_node(parent);
+        return -ENOSYS;
+    }
+    vfs_node_t *existing = parent->ops->finddir
+        ? parent->ops->finddir(parent, leaf) : NULL;
+    if (existing) {
+        mutex_unlock(&g_vfs_lock);
+        vfs_release_node(existing);
+        vfs_release_node(parent);
         return -EEXIST;
     }
 
     vfs_node_t *created = parent->ops->create(parent, leaf);
     mutex_unlock(&g_vfs_lock);
+    vfs_release_node(parent);
     return created ? 0 : -ENOMEM;
 }
 
@@ -251,11 +302,20 @@ int vfs_unlink(const char *path) {
 
     vfs_node_t *parent = resolve_path_locked(dir_path);
     if (!parent) { mutex_unlock(&g_vfs_lock); return -ENOENT; }
-    if (parent->type != VFS_TYPE_DIRECTORY) { mutex_unlock(&g_vfs_lock); return -ENOTDIR; }
-    if (!parent->ops || !parent->ops->unlink) { mutex_unlock(&g_vfs_lock); return -ENOSYS; }
+    if (parent->type != VFS_TYPE_DIRECTORY) {
+        mutex_unlock(&g_vfs_lock);
+        vfs_release_node(parent);
+        return -ENOTDIR;
+    }
+    if (!parent->ops || !parent->ops->unlink) {
+        mutex_unlock(&g_vfs_lock);
+        vfs_release_node(parent);
+        return -ENOSYS;
+    }
 
     int rc = parent->ops->unlink(parent, leaf);
     mutex_unlock(&g_vfs_lock);
+    vfs_release_node(parent);
     return rc;
 }
 
@@ -269,6 +329,7 @@ int vfs_stat(const char *path, vfs_stat_t *out) {
     out->type = node->type;
     out->size = node->length;
     mutex_unlock(&g_vfs_lock);
+    vfs_release_node(node);
     return 0;
 }
 
@@ -294,7 +355,11 @@ int vfs_open(pcb_t *proc, const char *path) {
 
     if (node->ops && node->ops->open) {
         int rc = node->ops->open(node);
-        if (rc != 0) { mutex_unlock(&g_vfs_lock); return rc; }
+        if (rc != 0) {
+            mutex_unlock(&g_vfs_lock);
+            vfs_release_node(node);
+            return rc;
+        }
     }
     mutex_unlock(&g_vfs_lock);
 
@@ -306,6 +371,7 @@ int vfs_open(pcb_t *proc, const char *path) {
     if (fd < 0 && node->ops && node->ops->close) {
         node->ops->close(node); /* rollback: gagal alloc fd, tutup lagi node-nya */
     }
+    if (fd < 0) vfs_release_node(node);
     return fd;
 }
 
@@ -320,7 +386,9 @@ int vfs_close(pcb_t *proc, int fd) {
         node->ops->close(node);
     }
 
-    return process_fd_release(proc, fd);
+    int rc = process_fd_release(proc, fd);
+    if (rc == 0) vfs_release_node(node);
+    return rc;
 }
 
 int64_t vfs_read(pcb_t *proc, int fd, uint64_t size, uint8_t *buffer) {
