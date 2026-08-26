@@ -10,6 +10,10 @@ int mmu_map_page(uint64_t pml4_phys, uint64_t vaddr, uint64_t paddr, uint64_t fl
     return paging_map(pml4_phys, vaddr, paddr, flags);
 }
 
+uint64_t mmu_unmap_page(uint64_t pml4_phys, uint64_t vaddr) {
+    return paging_unmap(pml4_phys, vaddr);
+}
+
 void mmu_enable_protection(void) {
     uint64_t cr0; __asm__ __volatile__("mov %%cr0, %0" : "=r"(cr0));
     cr0 |= (1ULL << 16); // WP: CPU gak bisa nulis page read-only walau ring0
@@ -96,8 +100,8 @@ void mmu_clear_user_space(uint64_t pml4_physical) {
  * sendiri (dari mmu_create_address_space()) dan kosong di area user.
  * Dipake sys_fork().
  */
-void mmu_clone_user_space(uint64_t dst_pml4_phys, uint64_t src_pml4_phys) {
-    if (!dst_pml4_phys || !src_pml4_phys) return;
+bool mmu_clone_user_space(uint64_t dst_pml4_phys, uint64_t src_pml4_phys) {
+    if (!dst_pml4_phys || !src_pml4_phys) return false;
     uint64_t *src_pml4 = (uint64_t*)src_pml4_phys;
 
     for (uint64_t i4 = 1; i4 < 256; i4++) {
@@ -117,20 +121,28 @@ void mmu_clone_user_space(uint64_t dst_pml4_phys, uint64_t src_pml4_phys) {
 
                     uint64_t vaddr = (i4 << 39) | (i3 << 30) | (i2 << 21) | (i1 << 12);
                     uint64_t src_phys = src_pt[i1] & PAGE_ADDRESS_MASK;
-                    uint64_t flags = src_pt[i1] & 0xFFF;
+                    uint64_t flags = src_pt[i1] & (0xFFFULL | PAGE_NX_FLAG);
 
                     void *dst_phys = pfa_alloc_page();
-                    if (!dst_phys) return; // OOM di tengah clone: proses anak bakal kurang lengkap
+                    if (!dst_phys) {
+                        mmu_clear_user_space(dst_pml4_phys);
+                        return false;
+                    }
 
                     for (int b = 0; b < PAGE_SIZE / 8; b++) {
                         ((uint64_t*)dst_phys)[b] = ((uint64_t*)src_phys)[b];
                     }
 
-                    paging_map(dst_pml4_phys, vaddr, (uint64_t)dst_phys, flags);
+                    if (paging_map(dst_pml4_phys, vaddr, (uint64_t)dst_phys, flags) != 0) {
+                        pfa_free_page(dst_phys);
+                        mmu_clear_user_space(dst_pml4_phys);
+                        return false;
+                    }
                 }
             }
         }
     }
+    return true;
 }
 
 uint64_t mmu_create_address_space(void) {

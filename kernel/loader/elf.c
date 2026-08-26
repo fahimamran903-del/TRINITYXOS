@@ -70,12 +70,14 @@ bool elf_load(pcb_t *pcb, const uint8_t *data, uint64_t size, uint64_t *entry_ou
     if (eh->e_type != 2) { serial_puts("[elf] bukan executable (ET_EXEC)\n"); return false; }
 
     const elf64_phdr_t *ph = (const elf64_phdr_t*)(data + eh->e_phoff);
+    uint64_t image_end = 0;
     for (int i = 0; i < eh->e_phnum; i++) {
         if (ph[i].p_type != PT_LOAD) continue;
 
         uint64_t vaddr_start = ph[i].p_vaddr & ~0xFFFULL;
         uint64_t vaddr_end = (ph[i].p_vaddr + ph[i].p_memsz + 0xFFF) & ~0xFFFULL;
         uint64_t num_pages = (vaddr_end - vaddr_start) / PAGE_SIZE;
+        if (vaddr_end > image_end) image_end = vaddr_end;
 
         /* G.3: hitung page flags dari ELF p_flags, BUKAN hardcoded true (RW) */
         uint64_t page_flags = elf_flags_to_page_flags(ph[i].p_flags);
@@ -105,6 +107,8 @@ bool elf_load(pcb_t *pcb, const uint8_t *data, uint64_t size, uint64_t *entry_ou
     }
 
     *entry_out = eh->e_entry;
+    pcb->user_brk_base = image_end;
+    pcb->user_brk = image_end;
     serial_puts("[elf] load ok, entry="); serial_put_uint64(eh->e_entry);
     /* Log permission info */
     serial_puts(" (W^X enforced)\n");

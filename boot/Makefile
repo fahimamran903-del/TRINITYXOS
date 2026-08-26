@@ -45,6 +45,9 @@ check:
 	@which $(OBJCOPY) >/dev/null || (echo "ERROR: objcopy tidak ditemukan"; exit 1)
 	@which $(NASM)    >/dev/null || (echo "ERROR: nasm tidak ditemukan (install nasm)"; exit 1)
 	@which xorriso    >/dev/null || (echo "ERROR: xorriso tidak ditemukan (install xorriso)"; exit 1)
+	@which mformat    >/dev/null || (echo "ERROR: mtools tidak ditemukan (install mtools)"; exit 1)
+	@which mmd        >/dev/null || (echo "ERROR: mtools tidak ditemukan (install mtools)"; exit 1)
+	@which mcopy      >/dev/null || (echo "ERROR: mtools tidak ditemukan (install mtools)"; exit 1)
 	@echo "Cek toolchain: OK"
 
 # Cari file OVMF secara otomatis
@@ -205,6 +208,20 @@ $(ISO_DIR)/boot/kernel.elf: $(KERNEL_ELF)
 	@mkdir -p $(dir $@)
 	cp $< $@
 
+EFI_BOOT_IMAGE := $(BOOT_BUILD)/efiboot.img
+ISO_EFI_IMAGE  := $(BIOS_DIR)/efiboot.img
+
+$(EFI_BOOT_IMAGE): $(BOOTLOADER_EFI) $(KERNEL_ELF)
+	rm -f $@
+	truncate -s 64M $@
+	mformat -i $@ -F -v TRINITYX ::
+	mmd -i $@ ::/EFI ::/EFI/BOOT ::/boot
+	mcopy -i $@ $(BOOTLOADER_EFI) ::/EFI/BOOT/BOOTX64.EFI
+	mcopy -i $@ $(KERNEL_ELF) ::/boot/kernel.elf
+
+$(ISO_EFI_IMAGE): $(EFI_BOOT_IMAGE)
+	cp $< $@
+
 # Buat ISO dengan xorriso (menggunakan isohdpfx yang ditemukan)
 #
 # PERBAIKAN PENTING: sebelumnya perintah ini hanya berisi
@@ -217,12 +234,12 @@ $(ISO_DIR)/boot/kernel.elf: $(KERNEL_ELF)
 # mbr.bin (boot sektor BIOS) juga sudah disalin ke ISO tapi tidak pernah
 # didaftarkan sebagai boot image apapun. Sekarang -b mendaftarkan mbr.bin
 # sebagai entri BIOS primer (no-emulation, memuat boot.S di 0x7C00), baru
-# kemudian -eltorito-alt-boot mendaftarkan BOOTX64.EFI sebagai entri UEFI.
-$(ISO_FILE): $(BOOTLOADER_EFI) $(MBR_BIN) $(ISO_DIR)/boot/kernel.elf
+# kemudian -eltorito-alt-boot mendaftarkan image FAT32 ESP sebagai entri UEFI.
+$(ISO_FILE): $(BOOTLOADER_EFI) $(MBR_BIN) $(ISO_DIR)/boot/kernel.elf $(ISO_EFI_IMAGE)
 	xorriso -as mkisofs \
                 -isohybrid-mbr $(ISOHDPFX) \
                 -b boot/mbr.bin -no-emul-boot -boot-load-size 4 -boot-info-table \
-                -eltorito-alt-boot -e EFI/BOOT/BOOTX64.EFI -no-emul-boot \
+                -eltorito-alt-boot -e boot/efiboot.img -no-emul-boot \
                 -isohybrid-gpt-basdat \
                 -o $@ $(ISO_DIR)
 

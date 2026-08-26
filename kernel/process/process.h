@@ -137,6 +137,11 @@ typedef struct process_control_block {
      * potongan memori virtual (user_stack_top) untuk berjalan di Ring3. */
     bool is_user;
     uint64_t user_stack_top;
+    uint64_t user_brk_base;
+    uint64_t user_brk;
+
+    bool wait_active;
+    pid_t waiting_for_pid;
 
     process_fd_t fd_table[PROCESS_MAX_FDS];
     mutex_t fd_lock;
@@ -227,6 +232,14 @@ pcb_t* thread_create(pcb_t *owner, void *entry_point);
  * lewat syscall sys_exit). Menandai TERMINATING; pembebasan aktual terjadi
  * lewat scheduler_reap_zombies() di luar konteks interrupt. */
 void process_exit(int exit_code);
+
+/* Lepaskan resource PCB yang sudah dilepas dari process/zombie list. */
+void process_release(pcb_t *process);
+
+/* Return PID child yang sudah selesai, 0 jika caller diblokir menunggu,
+ * atau -ECHILD jika tidak ada child yang cocok. pid=0 atau pid=-1 berarti
+ * child mana saja. */
+int64_t process_wait_prepare(pcb_t *parent, pid_t pid, int *status_out);
 
 /* Bebaskan semua proses berstatus DEAD di zombie list. Panggil dari idle
  * loop (konteks normal, BUKAN dari interrupt) — kfree/mmu_destroy tidak

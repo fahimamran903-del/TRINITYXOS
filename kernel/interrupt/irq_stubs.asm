@@ -11,24 +11,10 @@
 ; — race condition antar CPU atau IRQ berlapis mengakibatkan irq_dispatch
 ; membaca nomor IRQ yang salah.
 ;
-; Solusi: setiap stub meletakkan nomor IRQ di STACK pada posisi terendah
-; (bawah GPR block). Layout stack setelah stub + common:
-;     [r15]              <- rsp + 0   (process_stack_frame_t.r15)
-;     [r14]              <- rsp + 8
-;     ...
-;     [rax]              <- rsp + 14*8 (process_stack_frame_t.rax)
-;     [IRQ_NUM]          <- rsp + 15*8  (just below hardware frame)
-;     [RIP]              <- rsp + 16*8  (hardware frame start)
-;     [CS]
-;     [RFLAGS]
-;     [RSP]
-;     [SS]
-;
-; Karena IRQ_NUM berada di LUAR process_stack_frame_t (di bawah rax, di
-; atas RIP), layout struct PERSIS sama dengan yang diharapkan scheduler.
-; irq_dispatch bisa ambil IRQ_NUM lewat [frame + 15*8] atau lewat argumen
-; kedua yang dikirim common stub (kita pilih opsi kedua: argumen kedua
-; berupa pointer ke IRQ_NUM yang ada di stack).
+; Solusi: setiap stub menaruh nomor IRQ sementara di stack. Common stub
+; kemudian menggeser blok GPR satu qword ke atas sehingga slot IRQ tertimpa
+; dan frame yang disimpan scheduler kembali persis process_stack_frame_t:
+; [r15..rax][RIP][CS][RFLAGS][RSP][SS].
 ;
 ; Catatan: TRINITY belum mendukung SMP, tapi perbaikan ini membuat
 ; arsitektur siap untuk SMP tanpa perlu refactor IRQ stubs lagi.
@@ -39,23 +25,10 @@ section .text
 
 ; Macro: stub IRQ nomor %1
 ;
-; Setiap stub:
-;   1. Cadangkan 8 byte di stack (sub rsp, 8)
-;   2. Simpan user rax (push rax)
-;   3. Load rax = IRQ number
-;   4. Simpan IRQ number ke [rsp + 8] (slot cadangan di step 1)
-;   5. Restore user rax (pop rax)
-;   6. Jump ke irq_common_stub
-;
-; Setelah step 6, stack: [IRQ_NUM, hw_frame], rax = user rax.
 %macro IRQ_STUB 1
 global irq_stub_%1
 irq_stub_%1:
-    sub  rsp, 8                 ; cadangkan slot untuk IRQ_NUM
-    push rax                   ; simpan user rax
-    mov  rax, %1
-    mov  [rsp + 8], rax         ; tulis IRQ_NUM ke slot cadangan
-    pop  rax                   ; restore user rax
+    push qword %1
     jmp  irq_common_stub
 %endmacro
 
@@ -101,14 +74,22 @@ irq_common_stub:
     ;   [rsp + 0]   = r15  (process_stack_frame_t.r15, lowest)
     ;   ...
     ;   [rsp + 14*8] = rax  (process_stack_frame_t.rax, highest of GPR block)
-    ;   [rsp + 15*8] = IRQ_NUM  (di luar process_stack_frame_t)
+    ;   [rsp + 15*8] = IRQ_NUM
     ;   [rsp + 16*8] = RIP (hardware frame start)
-    ;   [rsp + 17*8] = CS
-    ;   [rsp + 18*8] = RFLAGS
-    ;   [rsp + 19*8] = RSP
-    ;   [rsp + 20*8] = SS
 
-    mov rdi, [rsp + 15*8]      ; argumen 1 = IRQ_NUM
+    mov rdx, [rsp + 15*8]      ; simpan IRQ_NUM sebelum slot ditimpa
+
+    ; Geser 15 GPR dari alamat tinggi ke rendah agar aman saat area overlap.
+    ; Setelah ini rsp+8 menunjuk frame process_stack_frame_t yang kontigu.
+%assign i 14
+%rep 15
+    mov rax, [rsp + i*8]
+    mov [rsp + (i+1)*8], rax
+%assign i i-1
+%endrep
+    add rsp, 8
+
+    mov rdi, rdx               ; argumen 1 = IRQ_NUM
     mov rsi, rsp               ; argumen 2 = process_stack_frame_t*
 
     call irq_dispatch
@@ -134,8 +115,6 @@ irq_common_stub:
     pop rcx
     pop rbx
     pop rax
-
-    add rsp, 8                 ; buang slot IRQ_NUM yang dipesan oleh stub
 
     iretq
 

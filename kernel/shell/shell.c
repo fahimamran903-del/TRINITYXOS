@@ -21,8 +21,16 @@ static void cmd_ls(const char *path) {
     if (!path || !*path) path = "/";
     vfs_node_t *dir = vfs_resolve_path(path);
     if (!dir) { out("tidak ada: "); out(path); out("\n"); return; }
-    if (dir->type != VFS_TYPE_DIRECTORY) { out("bukan direktori\n"); return; }
-    if (!dir->ops || !dir->ops->readdir) { out("(tidak bisa listing)\n"); return; }
+    if (dir->type != VFS_TYPE_DIRECTORY) {
+        out("bukan direktori\n");
+        vfs_release_node(dir);
+        return;
+    }
+    if (!dir->ops || !dir->ops->readdir) {
+        out("(tidak bisa listing)\n");
+        vfs_release_node(dir);
+        return;
+    }
 
     for (uint64_t i = 0; ; i++) {
         vfs_node_t *e = dir->ops->readdir(dir, i);
@@ -30,7 +38,9 @@ static void cmd_ls(const char *path) {
         out(e->name);
         if (e->type == VFS_TYPE_DIRECTORY) out("/");
         out("\n");
+        vfs_release_node(e);
     }
+    vfs_release_node(dir);
 }
 
 static void cmd_cat(const char *path) {

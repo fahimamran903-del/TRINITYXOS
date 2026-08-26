@@ -47,4 +47,4 @@ run /disk/bin/hello.elf -> [elf] load ok ... Hello from ELF user program! ... SY
 
 Bug yang ditemukan & dibenerin: vfs_mount() ke path selain "/" sebelumnya cuma dicatat di tabel mount tapi tidak pernah dipakai path resolver (jadi /disk/... selalu ENOENT walau sudah di-mount) — resolve_path sekarang cek prefix mount table. Nama file FAT 8.3 disimpan uppercase, matching awalnya case-sensitive (cat gagal buka file yang ditulis lowercase) — diperbaiki jadi case-insensitive.
 
-Belum sempurna (jujur): FAT32 read-only, ls kadang nampilin satu entry sampah (indikasi ada entry non-file/label yang belum difilter sempurna), AHCI belum ada (baru ATA PIO), belum ada write ke FAT32.
+Belum sempurna (jujur): FAT32 tetap read-only, AHCI belum ada (baru ATA PIO), dan belum ada write ke FAT32. Entry direktori invalid/reserved sekarang difilter dan node transient hasil `ls` dibebaskan setelah dipakai.

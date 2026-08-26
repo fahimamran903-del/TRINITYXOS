@@ -38,6 +38,7 @@ static vfs_node_ops_t g_fat32_ops = {
     .read = fat32_op_read,
     .readdir = fat32_op_readdir,
     .finddir = fat32_op_finddir,
+    .release = fat32_free_node,
 };
 
 static uint32_t fat_next_cluster(uint32_t cluster) {
@@ -58,7 +59,9 @@ static uint32_t cluster_to_lba(uint32_t cluster) {
 /* Salin nama 8.3 (11 byte, spasi-padded) jadi string biasa "NAME.EXT". */
 static void format_83_name(const uint8_t *raw, char *out) {
     int p = 0;
-    for (int i = 0; i < 8 && raw[i] != ' '; i++) out[p++] = (char)raw[i];
+    for (int i = 0; i < 8 && raw[i] != ' '; i++) {
+        out[p++] = (char)((i == 0 && raw[i] == 0x05) ? 0xE5 : raw[i]);
+    }
     if (raw[8] != ' ') {
         out[p++] = '.';
         for (int i = 8; i < 11 && raw[i] != ' '; i++) out[p++] = (char)raw[i];
@@ -80,6 +83,7 @@ static vfs_node_t *make_node(const char *name, uint32_t cluster, uint32_t size, 
     vn->ops = &g_fat32_ops;
     vn->fs_data = fn;
     vn->parent = parent;
+    vn->transient = true;
     return vn;
 }
 
@@ -125,10 +129,19 @@ static vfs_node_t *scan_dir(vfs_node_t *dir_node, const char *want_name, uint64_
                 if (ent[0] == 0xE5) continue;              // dihapus
                 if (ent[11] == 0x0F) continue;              // LFN entry, skip
                 if (ent[11] & 0x08) continue;               // volume label
+                if (ent[11] & 0xC0) continue;               // bit atribut reserved
 
                 char name[13];
                 format_83_name(ent, name);
                 if (name[0] == '\0') continue;
+
+                uint32_t clus = ((uint32_t)(ent[20] | (ent[21] << 8)) << 16) |
+                                (ent[26] | (ent[27] << 8));
+                clus &= 0x0FFFFFFF;
+                uint32_t size = *(uint32_t*)(ent + 28);
+                bool is_dir = (ent[11] & 0x10) != 0;
+                if ((is_dir || size != 0) &&
+                    (clus < 2 || clus >= 0x0FFFFFF8)) continue;
 
                 if (want_name) {
                     if (ci_strcmp(name, want_name) != 0) continue;
@@ -136,9 +149,6 @@ static vfs_node_t *scan_dir(vfs_node_t *dir_node, const char *want_name, uint64_
                     if (seen++ != want_index) continue;
                 }
 
-                uint32_t clus = ((uint32_t)(ent[20] | (ent[21] << 8)) << 16) | (ent[26] | (ent[27] << 8));
-                uint32_t size = *(uint32_t*)(ent + 28);
-                bool is_dir = (ent[11] & 0x10) != 0;
                 return make_node(name, clus, size, is_dir, dir_node);
             }
         }
@@ -204,9 +214,16 @@ vfs_node_t *fat32_mount(void) {
     g_fs.num_fats = boot[16];
     uint32_t sectors_per_fat16 = *(uint16_t*)(boot + 22);
     g_fs.sectors_per_fat = sectors_per_fat16 ? sectors_per_fat16 : *(uint32_t*)(boot + 36);
-    g_fs.root_cluster = *(uint32_t*)(boot + 44);
+    g_fs.root_cluster = *(uint32_t*)(boot + 44) & 0x0FFFFFFF;
 
-    if (g_fs.sectors_per_cluster == 0 || g_fs.sectors_per_fat == 0) {
+    if (g_fs.sectors_per_cluster == 0 ||
+        (g_fs.sectors_per_cluster & (g_fs.sectors_per_cluster - 1)) != 0 ||
+        g_fs.sectors_per_cluster > 128 ||
+        g_fs.reserved_sectors == 0 ||
+        g_fs.num_fats == 0 ||
+        g_fs.sectors_per_fat == 0 ||
+        g_fs.root_cluster < 2 ||
+        g_fs.root_cluster >= 0x0FFFFFF8) {
         serial_puts("[fat32] BPB tidak valid (kemungkinan FAT12/16, bukan FAT32)\n");
         return NULL;
     }
@@ -220,5 +237,7 @@ vfs_node_t *fat32_mount(void) {
     serial_puts(" sectors_per_cluster="); serial_put_uint64(g_fs.sectors_per_cluster);
     serial_puts("\n");
 
-    return make_node("/", g_fs.root_cluster, 0, true, NULL);
+    vfs_node_t *root = make_node("/", g_fs.root_cluster, 0, true, NULL);
+    if (root) root->transient = false;
+    return root;
 }

@@ -27,6 +27,26 @@ int paging_map(uint64_t pml4_phys, uint64_t vaddr, uint64_t paddr, uint64_t flag
     return 0;
 }
 
+uint64_t paging_unmap(uint64_t pml4_phys, uint64_t vaddr) {
+    if (!pml4_phys) return 0;
+    uint64_t *pml4 = (uint64_t*)pml4_phys;
+    uint64_t i4 = (vaddr >> 39) & 0x1FF, i3 = (vaddr >> 30) & 0x1FF;
+    uint64_t i2 = (vaddr >> 21) & 0x1FF, i1 = (vaddr >> 12) & 0x1FF;
+
+    uint64_t *tbl = pml4;
+    for (int lvl = 0; lvl < 3; lvl++) {
+        uint64_t idx = (lvl == 0) ? i4 : (lvl == 1) ? i3 : i2;
+        if (!(tbl[idx] & PAGE_PRESENT_FLAG)) return 0;
+        tbl = (uint64_t*)(tbl[idx] & PAGE_ADDRESS_MASK);
+    }
+    if (!(tbl[i1] & PAGE_PRESENT_FLAG)) return 0;
+
+    uint64_t phys = tbl[i1] & PAGE_ADDRESS_MASK;
+    tbl[i1] = 0;
+    __asm__ __volatile__("invlpg (%0)" :: "r"(vaddr) : "memory");
+    return phys;
+}
+
 uint64_t paging_translate(uint64_t pml4_phys, uint64_t vaddr) {
     if (!pml4_phys) return 0;
     uint64_t *pml4 = (uint64_t*)pml4_phys;

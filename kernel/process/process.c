@@ -8,6 +8,7 @@
 #include "../include/string.h"
 #include "../include/panic.h"
 #include "../include/errno.h"
+#include "../filesystem/vfs/vfs.h"
 
 #define MAX_PROCESSES 4096
 #define PROCESS_NAME_MAX_LEN 64
@@ -41,6 +42,21 @@ static pcb_t g_kernel_task;
 static bool g_kernel_task_ready = false;
 
 extern pcb_t* get_current_process(void);
+
+void process_release(pcb_t *process) {
+    if (!process) return;
+    for (int fd = 0; fd < PROCESS_MAX_FDS; fd++) {
+        if (process->fd_table[fd].used) vfs_close(process, fd);
+    }
+    if (process->page_table_physical && !process->is_thread) {
+        mmu_destroy_address_space(process->page_table_physical);
+    }
+    if (process->kernel_stack_base) {
+        kfree((void*)process->kernel_stack_base);
+    }
+    object_release(&process->obj);
+    kfree(process);
+}
 
 static void safe_strcpy(char* dest, const char* src, uint64_t n) {
     if (!dest || !src || n == 0) return; 
@@ -186,17 +202,7 @@ void process_terminate(uint64_t pid) {
 
     /* Bebaskan memori dengan aman di luar Lock */
     if (target_to_free) {
-        /* TAMBAHAN (Tahap 1): thread BERBAGI address space owner-nya —
-         * jangan destroy CR3 itu, atau proses owner (dan thread lain yang
-         * masih hidup) ikut kehilangan page table-nya. */
-        if (target_to_free->page_table_physical && !target_to_free->is_thread) {
-            mmu_destroy_address_space(target_to_free->page_table_physical);
-        }
-        if (target_to_free->kernel_stack_base) {
-            kfree((void*)target_to_free->kernel_stack_base);
-        }
-        object_release(&target_to_free->obj);
-        kfree(target_to_free);
+        process_release(target_to_free);
     }
 }
 

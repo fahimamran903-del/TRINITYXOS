@@ -99,6 +99,9 @@ typedef struct vfs_node_ops {
      * (file ATAU direktori kosong). Return 0 sukses, -errno saat gagal
      * (mis. -ENOENT tidak ada, -ENOTEMPTY direktori tidak kosong). */
     int (*unlink)(struct vfs_node *parent, const char *name);
+
+    /* Lepaskan node transient yang dibuat backend saat finddir/readdir. */
+    void (*release)(struct vfs_node *node);
 } vfs_node_ops_t;
 
 /* Representasi generic satu file/direktori, terlepas dari filesystem
@@ -111,6 +114,8 @@ typedef struct vfs_node {
     vfs_node_ops_t *ops;
     void *fs_data;
     struct vfs_node *parent;
+    bool transient;
+    bool owns_parent;
 } vfs_node_t;
 
 /* Hasil vfs_stat(): metadata generic sebuah node, tidak butuh op backend
@@ -164,6 +169,9 @@ int64_t vfs_write(pcb_t *proc, int fd, uint64_t size, const uint8_t *buffer);
 /* Cari node (file ATAU direktori) pada 'path' tanpa membuka file
  * descriptor. Return NULL jika tidak ditemukan/path tidak valid. */
 vfs_node_t *vfs_resolve_path(const char *path);
+
+/* Lepaskan hasil resolve/readdir yang ditandai transient oleh backend. */
+void vfs_release_node(vfs_node_t *node);
 
 /* TAMBAHAN (Hari 3): buat direktori baru di 'path' (mis. "/home/user").
  * Parent dari komponen terakhir HARUS sudah ada. Return 0 sukses, -ENOENT

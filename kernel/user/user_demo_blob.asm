@@ -12,7 +12,7 @@ section .rodata
 g_user_demo_start:
     mov rax, 2          ; SYS_WRITE
     mov rdi, 0x8000001000   ; alamat pesan (halaman data user)
-    mov rsi, 20         ; panjang pesan
+    mov rsi, 18         ; panjang pesan
     int 0x80
     mov rax, 1          ; SYS_EXIT
     mov rdi, 0
@@ -22,6 +22,6 @@ g_user_demo_start:
 g_user_demo_end:
 
 g_user_demo_msg: db "Hello from Ring3!", 10, 0
-g_user_demo_msg_len: dq 19
+g_user_demo_msg_len: dq 18
 
 section .note.GNU-stack noalloc noexec nowrite progbits
