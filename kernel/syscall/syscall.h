@@ -13,6 +13,11 @@
 #define SYS_GETPID 8
 #define SYS_BRK    9
 #define SYS_WAIT   10
+#define SYS_MMAP   11
+#define SYS_STAT   12
+#define SYS_LSEEK  13
+#define SYS_MKDIR  14
+#define SYS_PIPE   15
 #define SYSCALL_MAX 16
 
 void syscall_init(void);

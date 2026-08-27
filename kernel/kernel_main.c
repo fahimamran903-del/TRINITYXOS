@@ -243,6 +243,14 @@ void __attribute__((sysv_abi)) kernel_main(TRINITYX_BOOT_PARAMETERS *BootParams)
 
     scheduler_init_idle();
 
+    /* Reset penomoran PID ke 1 di sini: idle (di atas) sudah dapat PID-nya
+     * sendiri (boleh berapapun), tapi self-test IPC sebelumnya (shm_test_a/b
+     * di shared_memory_self_test()) sempat memakai lalu melepas PID 2 & 3
+     * -- tanpa reset ini, trinity-init akan jadi PID 4, bukan PID 1 secara
+     * harfiah seperti yang disyaratkan roadmap. Lihat komentar lengkap di
+     * process_reserve_pid1_for_init() (kernel/process/process.c). */
+    process_reserve_pid1_for_init();
+
     /* G.5: PID 1 (trinity-init) menggantikan shell sebagai init.
      * trinity-init akan menjalankan service_manager_init(), shell_init(),
      * dan main loop (zombie reap, service update, tty, net polling).

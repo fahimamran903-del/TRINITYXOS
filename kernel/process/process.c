@@ -8,6 +8,7 @@
 #include "../include/string.h"
 #include "../include/panic.h"
 #include "../include/errno.h"
+#include "../include/serial.h"
 #include "../filesystem/vfs/vfs.h"
 
 #define MAX_PROCESSES 4096
@@ -235,6 +236,48 @@ void process_init(void) {
 
 pcb_t* process_get_kernel_task(void) {
     return g_kernel_task_ready ? &g_kernel_task : NULL;
+}
+
+/*
+ * process_reserve_pid1_for_init: dipanggil TEPAT SEBELUM create_trinity_init()
+ * dari kernel_main.c.
+ *
+ * BUG (ditemukan lewat audit boot log, bukan cuma kode): urutan boot yang
+ * benar adalah idle -> trinity-init -> shell, TAPI self-test IPC yang
+ * jalan sebelumnya (shared_memory_self_test() secara eksplisit) memanggil
+ * process_create() dua kali untuk proses uji sementara ("shm_test_a/b"),
+ * lalu process_terminate() keduanya sebelum kembali. Proses uji ini
+ * benar-benar dibebaskan dari g_process_list_head (process_terminate()
+ * unlink+free langsung karena bukan proses aktif) -- TAPI g_next_pid tidak
+ * pernah mundur (memang seharusnya begitu, PID tidak boleh dipakai ulang
+ * untuk proses yang MASIH hidup). Akibatnya waktu idle & trinity-init
+ * akhirnya dibuat, penomoran sudah kepakai duluan: idle jadi PID lebih
+ * dari 1, trinity-init jadi PID 4 -- padahal roadmap/audit secara eksplisit
+ * mensyaratkan PID 1 == trinity-init secara harfiah, bukan cuma nama.
+ *
+ * Solusi yang paling minim risiko: TIDAK mengubah kebijakan "PID tidak
+ * pernah dipakai ulang" untuk proses yang benar-benar hidup (itu properti
+ * yang benar & sengaja dipertahankan) -- melainkan reset g_next_pid ke 1
+ * hanya pada satu titik yang aman: setelah SEMUA self-test yang membuat
+ * proses uji (shm, dst.) selesai dan proses ujinya sudah pasti dibebaskan,
+ * tapi SEBELUM idle atau trinity-init dibuat. Fungsi ini memverifikasi
+ * (di bawah lock) tidak ada proses PID 1 yang hidup sebelum reset --
+ * kalau ada (mis. fungsi ini dipanggil dua kali atau di titik yang salah),
+ * reset DIBATALKAN dan fungsi ini return false, supaya tidak pernah
+ * terjadi dua proses berbeda mengklaim PID yang sama.
+ */
+bool process_reserve_pid1_for_init(void) {
+    mutex_lock(&g_process_lock);
+    for (pcb_t *cur = g_process_list_head; cur; cur = cur->next) {
+        if (cur->pid == 1) {
+            mutex_unlock(&g_process_lock);
+            serial_puts("[process] process_reserve_pid1_for_init: PID 1 sudah dipakai, reset dibatalkan\n");
+            return false;
+        }
+    }
+    g_next_pid = 1;
+    mutex_unlock(&g_process_lock);
+    return true;
 }
 
 /* =========================================================================

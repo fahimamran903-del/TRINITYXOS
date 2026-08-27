@@ -109,6 +109,10 @@ bool elf_load(pcb_t *pcb, const uint8_t *data, uint64_t size, uint64_t *entry_ou
     *entry_out = eh->e_entry;
     pcb->user_brk_base = image_end;
     pcb->user_brk = image_end;
+    /* mmap region: base tetap, di bawah user_stack_top exec (0x92...) dan
+     * jauh di atas image/brk supaya tidak pernah tabrakan dengan heap yang
+     * tumbuh lewat brk(). Lihat MMAP_BASE_VADDR di syscall.c. */
+    pcb->user_mmap_next = 0x0000008000000000ULL;
     serial_puts("[elf] load ok, entry="); serial_put_uint64(eh->e_entry);
     /* Log permission info */
     serial_puts(" (W^X enforced)\n");

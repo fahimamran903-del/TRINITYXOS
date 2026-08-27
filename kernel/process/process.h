@@ -139,6 +139,10 @@ typedef struct process_control_block {
     uint64_t user_stack_top;
     uint64_t user_brk_base;
     uint64_t user_brk;
+    /* TAMBAHAN (syscall foundation): bump-allocator anonymous mmap.
+     * region terpisah dari brk (heap) dan dari stack tetap exec (lihat
+     * MMAP_BASE_VADDR di syscall.c) supaya tidak tabrakan. */
+    uint64_t user_mmap_next;
 
     bool wait_active;
     pid_t waiting_for_pid;
@@ -199,6 +203,12 @@ void process_init(void);
  * miliknya sendiri, persis desain UNIX asli (PID 0/1).
  */
 pcb_t* process_get_kernel_task(void);
+
+/* Reset penomoran PID ke 1 SEKALI, di titik aman sebelum trinity-init
+ * dibuat (dipanggil dari kernel_main.c, lihat komentar panjang di
+ * process.c). Return true kalau reset berhasil (tidak ada proses PID 1
+ * yang hidup saat ini), false kalau dibatalkan demi keamanan. */
+bool process_reserve_pid1_for_init(void);
 
 /* =========================================================================
  * API File Descriptor per-proses (dipakai oleh kernel/filesystem/vfs/vfs.c)

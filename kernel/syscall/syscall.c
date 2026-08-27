@@ -9,7 +9,14 @@
 #include "../console/console.h"
 #include "../filesystem/vfs/vfs.h"
 #include "../loader/elf.h"
+#include "../ipc/pipe_vfs.h"
+#include "../memory/paging.h"
 #include <stddef.h>
+
+/* Base tetap region anonymous mmap per-proses; lihat elf.c (user_mmap_next
+ * di-init ke nilai yang sama saat image di-load) dan komentar di
+ * kernel/process/process.h dekat field user_mmap_next. */
+#define MMAP_REGION_LIMIT 0x0000008F00000000ULL /* batas atas, jauh di bawah stack exec (0x92...) */
 
 typedef int64_t (*syscall_fn)(uint64_t a1, uint64_t a2, uint64_t a3);
 static syscall_fn g_syscall_table[SYSCALL_MAX] = {0};
@@ -123,6 +130,7 @@ static int64_t sys_fork(process_stack_frame_t *frame) {
     }
     child->user_brk_base = parent->user_brk_base;
     child->user_brk = parent->user_brk;
+    child->user_mmap_next = parent->user_mmap_next;
     process_prime_stack_fork_child(child, frame);
     child->user_stack_top = parent->user_stack_top;
 
@@ -305,6 +313,137 @@ static int64_t sys_brk(uint64_t new_brk, uint64_t a2, uint64_t a3) {
     return (int64_t)new_brk;
 }
 
+/* SYS_MMAP: anonymous-only bump allocator per-proses (tidak ada MAP_FIXED,
+ * tidak ada file-backed mapping — cukup untuk userland butuh memori
+ * tambahan tanpa lewat brk()). a1=length (byte), a2=prot (bit0=PROT_READ
+ * diabaikan karena user selalu butuh baca, bit1=PROT_WRITE, bit2=PROT_EXEC).
+ * Return alamat virtual awal mapping, atau -errno. */
+#define PROT_WRITE_BIT 0x2
+#define PROT_EXEC_BIT  0x4
+static int64_t sys_mmap(uint64_t length, uint64_t prot, uint64_t a3) {
+    (void)a3;
+    pcb_t *proc = get_current_process();
+    if (!proc || !proc->is_user) return -EINVAL;
+    if (length == 0) return -EINVAL;
+
+    uint64_t pages = (length + PAGE_SIZE - 1) / PAGE_SIZE;
+    uint64_t start = (proc->user_mmap_next + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    uint64_t end = start + pages * PAGE_SIZE;
+    if (end <= start || end > MMAP_REGION_LIMIT) return -ENOMEM;
+
+    uint64_t flags = PAGE_USER_FLAG;
+    flags |= (prot & PROT_WRITE_BIT) ? PAGE_RW_FLAG : 0;
+    flags |= (prot & PROT_EXEC_BIT) ? 0 : PAGE_NX_FLAG; /* NX kecuali diminta exec (W^X: exec+write dilarang) */
+    if ((prot & PROT_WRITE_BIT) && (prot & PROT_EXEC_BIT)) return -EINVAL; /* W^X */
+
+    uint64_t mapped = start;
+    for (uint64_t vaddr = start; vaddr < end; vaddr += PAGE_SIZE) {
+        void *phys = pfa_alloc_page();
+        if (!phys) {
+            for (uint64_t rb = start; rb < mapped; rb += PAGE_SIZE) {
+                uint64_t p = mmu_unmap_page(proc->page_table_physical, rb);
+                if (p) pfa_free_page((void*)p);
+            }
+            return -ENOMEM;
+        }
+        memset(phys, 0, PAGE_SIZE);
+        if (mmu_map_page(proc->page_table_physical, vaddr, (uint64_t)phys, flags) != 0) {
+            pfa_free_page(phys);
+            for (uint64_t rb = start; rb < mapped; rb += PAGE_SIZE) {
+                uint64_t p = mmu_unmap_page(proc->page_table_physical, rb);
+                if (p) pfa_free_page((void*)p);
+            }
+            return -ENOMEM;
+        }
+        mapped = vaddr + PAGE_SIZE;
+    }
+
+    proc->user_mmap_next = end;
+    serial_puts("[syscall] SYS_MMAP: PID="); serial_put_uint64(proc->pid);
+    serial_puts(" addr="); serial_put_uint64(start);
+    serial_puts(" len="); serial_put_uint64(pages * PAGE_SIZE); serial_puts("\n");
+    return (int64_t)start;
+}
+
+/* SYS_STAT: a1=path_ptr (user), a2=vfs_stat_t* (user, out). */
+static int64_t sys_stat(uint64_t path_ptr, uint64_t out_ptr, uint64_t a3) {
+    (void)a3;
+    if (!user_access_ok((const void*)path_ptr, 1, false)) return -EINVAL;
+    if (!user_access_ok((void*)out_ptr, sizeof(vfs_stat_t), true)) return -EINVAL;
+
+    char path[256];
+    if (strncpy_from_user(path, (const char*)path_ptr, sizeof(path)) == 0) return -EINVAL;
+
+    vfs_stat_t st;
+    int rc = vfs_stat(path, &st);
+    if (rc != 0) return rc;
+
+    if (copy_to_user((void*)out_ptr, &st, sizeof(st)) != sizeof(st)) return -EINVAL;
+    return 0;
+}
+
+/* SYS_LSEEK: a1=fd, a2=offset (signed dikemas di uint64_t), a3=whence
+ * (0=SEEK_SET, 1=SEEK_CUR, 2=SEEK_END). Return offset baru, atau -errno. */
+#define SEEK_SET_ 0
+#define SEEK_CUR_ 1
+#define SEEK_END_ 2
+static int64_t sys_lseek(uint64_t fd, uint64_t offset, uint64_t whence) {
+    pcb_t *proc = get_current_process();
+    if (!proc) return -EINVAL;
+
+    uint64_t cur_offset = 0;
+    struct vfs_node *node = process_fd_get(proc, (int)fd, &cur_offset);
+    if (!node) return -EBADF;
+
+    int64_t signed_offset = (int64_t)offset;
+    int64_t new_offset;
+    if (whence == SEEK_SET_) {
+        new_offset = signed_offset;
+    } else if (whence == SEEK_CUR_) {
+        new_offset = (int64_t)cur_offset + signed_offset;
+    } else if (whence == SEEK_END_) {
+        new_offset = (int64_t)node->length + signed_offset;
+    } else {
+        return -EINVAL;
+    }
+    if (new_offset < 0) return -EINVAL;
+
+    int rc = process_fd_set_offset(proc, (int)fd, (uint64_t)new_offset);
+    if (rc != 0) return rc;
+    return new_offset;
+}
+
+/* SYS_MKDIR: a1=path_ptr (user). */
+static int64_t sys_mkdir(uint64_t path_ptr, uint64_t a2, uint64_t a3) {
+    (void)a2; (void)a3;
+    if (!user_access_ok((const void*)path_ptr, 1, false)) return -EINVAL;
+    char path[256];
+    if (strncpy_from_user(path, (const char*)path_ptr, sizeof(path)) == 0) return -EINVAL;
+    return vfs_mkdir(path);
+}
+
+/* SYS_PIPE: a1=fds_ptr (user, int[2] out — fds[0]=read end, fds[1]=write end). */
+static int64_t sys_pipe(uint64_t fds_ptr, uint64_t a2, uint64_t a3) {
+    (void)a2; (void)a3;
+    pcb_t *proc = get_current_process();
+    if (!proc) return -EINVAL;
+    if (!user_access_ok((void*)fds_ptr, sizeof(int) * 2, true)) return -EINVAL;
+
+    int fds[2];
+    int rc = pipe_vfs_create_pair(proc, fds);
+    if (rc != 0) return rc;
+
+    if (copy_to_user((void*)fds_ptr, fds, sizeof(fds)) != sizeof(fds)) {
+        process_fd_release(proc, fds[0]);
+        process_fd_release(proc, fds[1]);
+        return -EINVAL;
+    }
+    serial_puts("[syscall] SYS_PIPE: PID="); serial_put_uint64(proc->pid);
+    serial_puts(" rfd="); serial_put_uint64((uint64_t)fds[0]);
+    serial_puts(" wfd="); serial_put_uint64((uint64_t)fds[1]); serial_puts("\n");
+    return 0;
+}
+
 static int64_t sys_wait(uint64_t pid, uint64_t status_ptr, uint64_t a3) {
     (void)a3;
     pcb_t *proc = get_current_process();
@@ -337,6 +476,11 @@ void syscall_init(void) {
     g_syscall_table[SYS_GETPID] = sys_getpid;
     g_syscall_table[SYS_BRK] = sys_brk;
     g_syscall_table[SYS_WAIT] = sys_wait;
+    g_syscall_table[SYS_MMAP] = sys_mmap;
+    g_syscall_table[SYS_STAT] = sys_stat;
+    g_syscall_table[SYS_LSEEK] = sys_lseek;
+    g_syscall_table[SYS_MKDIR] = sys_mkdir;
+    g_syscall_table[SYS_PIPE] = sys_pipe;
     /* SYS_FORK dan SYS_EXEC sengaja TIDAK dimasukkan ke tabel ini — lihat
      * catatan di atas sys_fork(); keduanya ditangani langsung di
      * syscall_dispatch() karena butuh akses ke process_stack_frame_t. */
