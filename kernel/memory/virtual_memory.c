@@ -5,6 +5,7 @@
 #include "paging.h"
 #include "../include/memory.h"
 #include "../include/serial.h"
+#include "../include/cpu.h"
 
 int mmu_map_page(uint64_t pml4_phys, uint64_t vaddr, uint64_t paddr, uint64_t flags) {
     return paging_map(pml4_phys, vaddr, paddr, flags);
@@ -14,7 +15,12 @@ uint64_t mmu_unmap_page(uint64_t pml4_phys, uint64_t vaddr) {
     return paging_unmap(pml4_phys, vaddr);
 }
 
-void mmu_enable_protection(void) {
+bool mmu_enable_protection(void) {
+    const cpu_features_t *f = cpu_features();
+    if (!f || !f->nx) {
+        serial_puts("[mmu] CPU tidak mendukung NX; W^X tidak dapat dijamin\n");
+        return false;
+    }
     uint64_t cr0; __asm__ __volatile__("mov %%cr0, %0" : "=r"(cr0));
     cr0 |= (1ULL << 16); // WP: CPU gak bisa nulis page read-only walau ring0
     __asm__ __volatile__("mov %0, %%cr0" :: "r"(cr0));
@@ -23,6 +29,7 @@ void mmu_enable_protection(void) {
     __asm__ __volatile__("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0xC0000080)); // EFER
     lo |= (1 << 11); // NXE
     __asm__ __volatile__("wrmsr" :: "a"(lo), "d"(hi), "c"(0xC0000080));
+    return true;
 }
 
 /*
@@ -141,6 +148,37 @@ bool mmu_clone_user_space(uint64_t dst_pml4_phys, uint64_t src_pml4_phys) {
                 }
             }
         }
+    }
+    return true;
+}
+
+
+static bool user_range_canonical(uint64_t addr, uint64_t len) {
+    if (addr < 0x8000000000ULL || addr > 0x00007FFFFFFFFFFFULL) return false;
+    if (len == 0) return true;
+    if (len - 1 > 0x00007FFFFFFFFFFFULL - addr) return false;
+    return true;
+}
+
+bool mmu_user_range_ok(uint64_t pml4_phys, uint64_t vaddr, uint64_t len, bool write) {
+    if (!pml4_phys || !user_range_canonical(vaddr, len)) return false;
+    if (len == 0) return true;
+    uint64_t end = vaddr + len;
+    for (uint64_t va = vaddr & ~0xFFFULL; va < end; va += PAGE_SIZE) {
+        uint64_t *pml4 = (uint64_t*)pml4_phys;
+        uint64_t i4=(va>>39)&0x1FF, i3=(va>>30)&0x1FF, i2=(va>>21)&0x1FF, i1=(va>>12)&0x1FF;
+        uint64_t e=pml4[i4]; if (!(e&PAGE_PRESENT_FLAG) || !(e&PAGE_USER_FLAG)) return false;
+        uint64_t *pdpt=(uint64_t*)(e&PAGE_ADDRESS_MASK); e=pdpt[i3];
+        if (!(e&PAGE_PRESENT_FLAG) || !(e&PAGE_USER_FLAG)) return false;
+        uint64_t *pd=(uint64_t*)(e&PAGE_ADDRESS_MASK); e=pd[i2];
+        if (!(e&PAGE_PRESENT_FLAG) || !(e&PAGE_USER_FLAG)) return false;
+        if (e & (1ULL<<7)) { if (write && !(e&PAGE_RW_FLAG)) return false; }
+        else {
+            uint64_t *pt=(uint64_t*)(e&PAGE_ADDRESS_MASK); e=pt[i1];
+            if (!(e&PAGE_PRESENT_FLAG) || !(e&PAGE_USER_FLAG)) return false;
+            if (write && !(e&PAGE_RW_FLAG)) return false;
+        }
+        if (va > UINT64_MAX - PAGE_SIZE) break;
     }
     return true;
 }

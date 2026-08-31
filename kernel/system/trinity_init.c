@@ -83,7 +83,7 @@ static void trinity_init_entry(void) {
         /* 4. Network polling */
         net_poll();
 
-        /* 5. Heartbeat */
+        /* 6. Heartbeat */
         if (ticks - last_reported >= 500) {
             serial_puts("[trinity-init] heartbeat tick=");
             serial_put_uint64(ticks);

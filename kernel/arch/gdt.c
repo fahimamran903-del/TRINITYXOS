@@ -23,11 +23,11 @@ static tss_t g_tss;
  *
  * Index TSS.ist[] (IDT gate IST field adalah 1-based — gate IST=n
  * memakai TSS.ist[n]):
- *   ist[1] -> IST1 -> #DF (Double Fault)
- *   ist[2] -> IST2 -> NMI
- *   ist[3] -> IST3 -> #MC (Machine Check)
- *   ist[4] -> IST4 -> #SS (Stack-Segment Fault)
- *   ist[5] -> IST5 -> #NP (Segment Not Present)
+ *   ist[0] -> IST1 -> #DF (Double Fault)
+ *   ist[1] -> IST2 -> NMI
+ *   ist[2] -> IST3 -> #MC (Machine Check)
+ *   ist[3] -> IST4 -> #SS (Stack-Segment Fault)
+ *   ist[4] -> IST5 -> #NP (Segment Not Present)
  *
  * IST stacks TIDAK perlu diinisialisasi (kernel mode tidak pernah baca dari
  * stack kecuali saat push). Yang penting alamatnya valid di memori fisik
@@ -78,12 +78,12 @@ void gdt_init(void) {
      *
      * Pakai TOP stack (bukan base) karena stack x86_64 grow downward:
      * RSP awal = alamat tertinggi dari buffer. */
-    g_tss.ist[1] = (uint64_t)g_ist_stack_df  + IST_STACK_SIZE;
-    g_tss.ist[2] = (uint64_t)g_ist_stack_nmi + IST_STACK_SIZE;
-    g_tss.ist[3] = (uint64_t)g_ist_stack_mc  + IST_STACK_SIZE;
-    g_tss.ist[4] = (uint64_t)g_ist_stack_ss  + IST_STACK_SIZE;
-    g_tss.ist[5] = (uint64_t)g_ist_stack_np  + IST_STACK_SIZE;
-    /* ist[0] dan ist[6] tidak dipakai (IST=0 => pakai RSP proses) */
+    g_tss.ist[0] = (uint64_t)g_ist_stack_df  + IST_STACK_SIZE;
+    g_tss.ist[1] = (uint64_t)g_ist_stack_nmi + IST_STACK_SIZE;
+    g_tss.ist[2] = (uint64_t)g_ist_stack_mc  + IST_STACK_SIZE;
+    g_tss.ist[3] = (uint64_t)g_ist_stack_ss  + IST_STACK_SIZE;
+    g_tss.ist[4] = (uint64_t)g_ist_stack_np  + IST_STACK_SIZE;
+    /* ist[5] dan ist[6] tidak dipakai. IST=0 berarti pakai RSP saat ini. */
 
     uint64_t tss_base = (uint64_t)&g_tss;
     uint32_t tss_limit = sizeof(g_tss) - 1;

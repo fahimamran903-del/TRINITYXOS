@@ -117,6 +117,32 @@ bool acpi_init(uint64_t rsdp_addr) {
     return true;
 }
 
+
+uint32_t acpi_get_lapic_ids(uint32_t *ids, uint32_t capacity) {
+    if (!ids || capacity == 0 || !g_root_sdt) return 0;
+    sdt_header_t *madt = find_table(g_root_sdt, g_root_is_xsdt, "APIC");
+    if (!madt || madt->length < sizeof(sdt_header_t) + 8) return 0;
+
+    uint8_t *p = (uint8_t *)madt + sizeof(sdt_header_t) + 8; /* LAPIC addr + flags */
+    uint8_t *end = (uint8_t *)madt + madt->length;
+    uint32_t count = 0;
+    while (p + 2 <= end) {
+        uint8_t type = p[0], len = p[1];
+        if (len < 2 || p + len > end) break;
+        if (type == 0 && len >= 8) { /* Processor Local APIC */
+            uint8_t id = p[3];
+            uint32_t flags = *(uint32_t *)(p + 4);
+            if ((flags & 1U) && count < capacity) ids[count++] = id;
+        } else if (type == 9 && len >= 16) { /* Processor Local x2APIC */
+            uint32_t id = *(uint32_t *)(p + 4);
+            uint32_t flags = *(uint32_t *)(p + 8);
+            if ((flags & 1U) && count < capacity) ids[count++] = id;
+        }
+        p += len;
+    }
+    return count;
+}
+
 void *acpi_find_table(const char *sig) {
     if (!g_root_sdt) return NULL;
     return find_table(g_root_sdt, g_root_is_xsdt, sig);

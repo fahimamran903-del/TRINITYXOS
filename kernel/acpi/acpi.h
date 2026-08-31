@@ -7,6 +7,9 @@
 bool acpi_init(uint64_t rsdp_addr);
 void *acpi_find_table(const char *sig); // NULL kalo gak ketemu
 
+/* Enumerate enabled x86 local APIC IDs from MADT. Returns number written. */
+uint32_t acpi_get_lapic_ids(uint32_t *ids, uint32_t capacity);
+
 /* Cuma ngecek apakah state itu didukung firmware, TANPA memicu transisi
  * hardware. Aman dipanggil dari self-test. */
 bool acpi_check_sleep_state(const char *state_name);

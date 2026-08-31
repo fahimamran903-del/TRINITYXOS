@@ -54,11 +54,11 @@ typedef struct {
 #pragma pack(pop)
 
 static uint16_t net_checksum(const void *data, uint32_t len) {
-    const uint16_t *p = (const uint16_t*)data;
+    const uint8_t *p = (const uint8_t*)data;
     uint32_t sum = 0;
-    while (len > 1) { sum += *p++; len -= 2; }
-    if (len) sum += *(const uint8_t*)p;
-    while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
+    while (len >= 2) { sum += ((uint16_t)p[0] << 8) | p[1]; p += 2; len -= 2; }
+    if (len) sum += (uint16_t)p[0] << 8;
+    while (sum >> 16) sum = (sum & 0xFFFFU) + (sum >> 16);
     return (uint16_t)~sum;
 }
 
@@ -120,7 +120,7 @@ static void handle_icmp(const ip_header_t *ip, const uint8_t *payload, uint16_t 
     icmp_header_t *reply = (icmp_header_t*)buf;
     reply->type = 0; // echo reply
     reply->checksum = 0;
-    reply->checksum = net_checksum(buf, len);
+    reply->checksum = htons(net_checksum(buf, len));
 
     ip_header_t iphdr;
     iphdr.ver_ihl = 0x45; iphdr.tos = 0;
@@ -130,7 +130,7 @@ static void handle_icmp(const ip_header_t *ip, const uint8_t *payload, uint16_t 
     iphdr.checksum = 0;
     iphdr.src_ip = htonl(g_my_ip);
     iphdr.dst_ip = ip->src_ip;
-    iphdr.checksum = net_checksum(&iphdr, sizeof(iphdr));
+    iphdr.checksum = htons(net_checksum(&iphdr, sizeof(iphdr)));
 
     static uint8_t ip_packet[1500];
     memcpy(ip_packet, &iphdr, sizeof(iphdr));
@@ -142,14 +142,14 @@ static void handle_icmp(const ip_header_t *ip, const uint8_t *payload, uint16_t 
 void net_send_ping(uint32_t dst_ip) {
     icmp_header_t icmp;
     icmp.type = 8; icmp.code = 0; icmp.checksum = 0; icmp.id = htons(1); icmp.seq = htons(1);
-    icmp.checksum = net_checksum(&icmp, sizeof(icmp));
+    icmp.checksum = htons(net_checksum(&icmp, sizeof(icmp)));
 
     ip_header_t ip;
     ip.ver_ihl = 0x45; ip.tos = 0;
     ip.total_len = htons((uint16_t)(sizeof(ip) + sizeof(icmp)));
     ip.id = 0; ip.flags_frag = 0; ip.ttl = 64; ip.protocol = 1; ip.checksum = 0;
     ip.src_ip = htonl(g_my_ip); ip.dst_ip = htonl(dst_ip);
-    ip.checksum = net_checksum(&ip, sizeof(ip));
+    ip.checksum = htons(net_checksum(&ip, sizeof(ip)));
 
     static uint8_t packet[128];
     memcpy(packet, &ip, sizeof(ip));
@@ -177,8 +177,15 @@ void net_poll(void) {
     } else if (ethertype == 0x0800) {
         if (plen < sizeof(ip_header_t)) return;
         ip_header_t *ip = (ip_header_t*)payload;
+        uint8_t ihl = (uint8_t)(ip->ver_ihl & 0x0F);
+        if ((ip->ver_ihl >> 4) != 4 || ihl < 5) return;
+        uint16_t ip_hlen = (uint16_t)ihl * 4U;
+        uint16_t total_len = htons(ip->total_len);
+        if (total_len < ip_hlen || total_len > plen) return;
+        if (net_checksum(ip, ip_hlen) != 0) return;
+        if (ip->dst_ip != htonl(g_my_ip)) return;
         if (ip->protocol == 1) { // ICMP
-            handle_icmp(ip, payload + sizeof(ip_header_t), (uint16_t)(plen - sizeof(ip_header_t)), eh->src);
+            handle_icmp(ip, payload + ip_hlen, (uint16_t)(total_len - ip_hlen), eh->src);
         }
     }
 }

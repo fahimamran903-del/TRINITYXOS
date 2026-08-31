@@ -22,6 +22,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "../process/process.h"
+#include "../memory/virtual_memory.h"
 
 /*
  * Batas user space di TRINITY-X:
@@ -90,14 +91,12 @@ static inline bool user_access_ok(const void *ptr, uint64_t len, bool write) {
     uint64_t end = (len > 0) ? (addr + len) : (addr + 1);
     if (end > USER_ADDR_MAX) return false;
 
-    /* B2 FIX tambahan: pastikan alamat canonical. Bit 47-63 harus sama
-     * (semua 0 untuk user, semua 1 untuk kernel). Karena cek USER_ADDR_MAX
-     * di atas sudah menjamin < 2^47, alamat yang lolos otomatis canonical
-     * (bit 47 ke atas = 0). Tapi defense-in-depth: tetap reject kalau ada
-     * bit tersembunyi yang nyala. */
+    /* B2 FIX tambahan: pastikan alamat canonical. */
     if (addr & 0xFFFF800000000000ULL) return false;
 
-    return true;
+    pcb_t *proc = get_current_process();
+    if (!proc || !proc->page_table_physical) return false;
+    return mmu_user_range_ok(proc->page_table_physical, addr, len, write);
 }
 
 /*

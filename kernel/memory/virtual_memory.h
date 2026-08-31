@@ -14,6 +14,7 @@ void mmu_clear_user_space(uint64_t pml4_physical);
 /* Duplikasi PENUH (bukan copy-on-write) semua halaman user dari src ke
  * dst. dst harus PML4 baru yang masih kosong di area user. Dipake fork(). */
 bool mmu_clone_user_space(uint64_t dst_pml4_phys, uint64_t src_pml4_phys);
+bool mmu_user_range_ok(uint64_t pml4_phys, uint64_t vaddr, uint64_t len, bool write);
 
 #define MMU_PAGE_RW    0x02
 #define MMU_PAGE_USER  0x04
@@ -21,6 +22,6 @@ bool mmu_clone_user_space(uint64_t dst_pml4_phys, uint64_t src_pml4_phys);
 int mmu_map_page(uint64_t pml4_phys, uint64_t vaddr, uint64_t paddr, uint64_t flags);
 uint64_t mmu_unmap_page(uint64_t pml4_phys, uint64_t vaddr);
 
-void mmu_enable_protection(void); // nyalain CR0.WP + EFER.NXE
+bool mmu_enable_protection(void); // nyalain CR0.WP + EFER.NXE bila CPU mendukung NX
 
 #endif

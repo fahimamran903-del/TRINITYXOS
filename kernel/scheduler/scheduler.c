@@ -260,11 +260,8 @@ void scheduler_reap_zombies(void) {
 
 static void idle_task_entry(void) {
     while (1) {
+        /* Desktop tick — update WM, render layar */
         __asm__ __volatile__("sti; hlt");
-        /* G.5: zombie reap, TTY, net, dan heartbeat sekarang
-         * dijalankan oleh PID 1 (trinity-init). Idle task hanya
-         * bertugas mengisi waktu kosong ketika tidak ada proses
-         * runnable lainnya. */
     }
 }
 

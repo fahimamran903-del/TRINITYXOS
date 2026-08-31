@@ -1,23 +1,8 @@
 # =============================================================================
-# TRINITY-X KERNEL PROJECT - UNIFIED BUILD SYSTEM (FINAL)
+# TRINITY-X KERNEL PROJECT - UNIFIED BUILD SYSTEM (FINAL FIXED + OVMF)
 # /TRINITYX/boot/Makefile
 # =============================================================================
 
-# -----------------------------------------------------------------------------
-# 1.  VARIABEL PROYEK & DIREKTORI
-# -----------------------------------------------------------------------------
-# PERBAIKAN KRUSIAL: sebelumnya komentar '# karena Makefile di boot/, naik
-# satu folder' ditulis di baris yang sama SETELAH nilai '..', dipisahkan
-# banyak spasi. GNU Make memang membuang teks '#...' sebagai komentar, TAPI
-# TIDAK membuang spasi di depannya, sehingga ROOT_DIR sebenarnya bernilai
-# "..                      " (titik-dua diikuti banyak spasi tersembunyi!).
-# Setiap variabel turunan seperti $(ROOT_DIR)/build lalu menjadi
-# "..                      /build" — ketika dipakai sebagai target rule,
-# Make membacanya sebagai DUA target terpisah ("..", dan "/build/...")
-# yang dipisah oleh whitespace, merusak SELURUH rule di file ini (itulah
-# sumber error "missing separator", "overriding recipe for target '..'",
-# dan "find: '/kernel': No such file or directory"). Karena Makefile di
-# boot/, kita naik satu folder ke root proyek.
 ROOT_DIR      := ..
 BUILD_DIR     := $(ROOT_DIR)/build
 ISO_DIR       := $(BUILD_DIR)/iso
@@ -26,19 +11,21 @@ BIOS_DIR      := $(ISO_DIR)/boot
 KERNEL_BUILD  := $(BUILD_DIR)/kernel
 BOOT_BUILD    := $(BUILD_DIR)/boot
 
-# Toolchain
 CC            := gcc
-# AS dipakai untuk file .S (preprocessed assembler)
 AS            := gcc
 LD            := ld
 OBJCOPY       := objcopy
 AR            := ar
 NASM          := nasm
 
-# -----------------------------------------------------------------------------
-# 2.  CEK KETERSEDIAAN TOOLCHAIN & FILE-FILE PENTING (otomatis)
-# -----------------------------------------------------------------------------
-.PHONY: check
+.PHONY: check source-check
+source-check:
+	@echo "Memeriksa seluruh source C dengan -Wall -Wextra -Werror..."
+	@set -e; for f in $$(find $(KERNEL_SRC_DIR) -type f -name '*.c' 2>/dev/null); do \
+		$(CC) $(CFLAGS_KERNEL) -I$(ROOT_DIR)/kernel/include -I$(ROOT_DIR)/kernel -fsyntax-only $$f; \
+	done
+	@echo "Source-check: OK"
+
 check:
 	@which $(CC)      >/dev/null || (echo "ERROR: gcc tidak ditemukan"; exit 1)
 	@which $(LD)      >/dev/null || (echo "ERROR: ld tidak ditemukan"; exit 1)
@@ -50,168 +37,151 @@ check:
 	@which mcopy      >/dev/null || (echo "ERROR: mtools tidak ditemukan (install mtools)"; exit 1)
 	@echo "Cek toolchain: OK"
 
-# Cari file OVMF secara otomatis
-OVMF_PATH := $(shell find /usr/share -name "OVMF_CODE.fd" 2>/dev/null | head -1)
+OVMF_PATH := $(shell find /usr/share -name "OVMF_CODE*.fd" 2>/dev/null | head -1)
 ifeq ($(strip $(OVMF_PATH)),)
-OVMF_PATH := /usr/share/OVMF/OVMF_CODE.fd
-# default, dipakai jika pencarian otomatis di atas gagal menemukan file
+OVMF_PATH := /usr/share/edk2/x64/OVMF_CODE.4m.fd
 endif
 
-# Cari isohdpfx.bin (untuk BIOS hybrid)
 ISOHDPFX := $(shell find /usr/lib /usr/share -name "isohdpfx.bin" 2>/dev/null | head -1)
 ifeq ($(strip $(ISOHDPFX)),)
-$(warning "isohdpfx.bin tidak ditemukan, BIOS boot mungkin gagal. Install syslinux atau isolinux.")
 ISOHDPFX := /usr/lib/ISOLINUX/isohdpfx.bin
-# fallback jika tidak ditemukan otomatis
 endif
 
-# -----------------------------------------------------------------------------
-# 3.  FLAGS KOMPILASI / LINK
-# -----------------------------------------------------------------------------
-# UEFI bootloader
-# B-FIX-MAKEFILE: tambah -Werror supaya warning (mis. implicit pointer-to-int
-# cast yang menyembunyikan bug B1) langsung jadi error dan build gagal.
-# Tanpa -Werror, bug seperti mmu_map_page(proc, ...) dengan tipe argumen
-# salah lolos sebagai warning dan korupsi memori runtime terjadi.
 CFLAGS_UEFI   := -Wall -Wextra -Werror -ffreestanding -fno-builtin -fno-stack-protector \
-                 -fshort-wchar -mno-red-zone -maccumulate-outgoing-args \
+                 -fshort-wchar -fpic -mno-red-zone -mno-mmx -mno-sse -mno-sse2 \
+                 -maccumulate-outgoing-args -fno-stack-check \
                  -O2 -I/usr/include/efi -I/usr/include/efi/x86_64 -DEFI_FUNCTION_WRAPPER
-# ASFLAGS dipakai untuk file .S
 ASFLAGS       := -c -x assembler-with-cpp
 LDFLAGS_UEFI  := -nostdlib -znocombreloc \
                  -T /usr/lib/elf_x86_64_efi.lds \
                  -shared -Bsymbolic -L/usr/lib
 LIBS_UEFI     := -lefi -lgnuefi
 
-# Kernel (dengan dependency generation)
-# PERBAIKAN:
-#  - "-fno-rtti" dihapus: flag ini hanya berlaku untuk C++, di C cuma
-#    menghasilkan warning tiap kali kompilasi (tidak ada efek nyata).
-#  - "-fno-pic -fno-pie" ditambahkan: tanpa ini, GCC modern (default toolchain
-#    Ubuntu mengaktifkan PIE) akan GAGAL kompilasi setiap file kernel dengan
-#    error "code model kernel does not support PIC mode", karena
-#    -mcmodel=kernel tidak kompatibel dengan kode posisi-independen.
-#  - "-mgeneral-regs-only" ditambahkan: tanpa ini, compiler GAGAL pada semua
-#    fungsi __attribute__((interrupt)) di kernel/arch/idt.c dengan error
-#    "SSE instructions aren't allowed in an interrupt service routine".
-#  - B-FIX-MAKEFILE: tambah -Werror supaya bug seperti B1 (passing pcb_t* ke
-#    parameter uint64_t) langsung jadi error build, bukan warning yang
-#    diabaikan. Juga supaya penambahan ekstensi ke depan tidak bisa lolos
-#    tanpa membersihkan semua warning.
 CFLAGS_KERNEL := -Wall -Wextra -Werror -ffreestanding -fno-builtin -fno-stack-protector \
                  -fno-exceptions -mno-red-zone -O2 -g \
                  -mcmodel=kernel -fno-pic -fno-pie -mgeneral-regs-only \
-                 -MMD -MP   # untuk generate dependency .d
+                 -MMD -MP
 LDFLAGS_KERNEL:= -nostdlib -static -m elf_x86_64 -T $(ROOT_DIR)/kernel/linker.ld
 
-# NASM flags (ELF64, dengan debug info)
 NASMFLAGS     := -f elf64 -g -F dwarf
 
-# -----------------------------------------------------------------------------
-# 4.  TARGET UTAMA
-# -----------------------------------------------------------------------------
+# Aturan untuk membuat direktori secara otomatis
+$(BOOT_BUILD):
+	@mkdir -p $@
+
+$(KERNEL_BUILD):
+	@mkdir -p $@
+
+$(ISO_DIR):
+	@mkdir -p $@
+
+$(EFI_DIR):
+	@mkdir -p $@
+
+$(BIOS_DIR):
+	@mkdir -p $@
+
 .PHONY: all
-all: check prepare build-bootloader build-kernel create-iso
+all: check build-bootloader build-kernel create-iso
 	@echo "================================================="
 	@echo "TRINITY-X berhasil dibangun! Jalankan 'make run'."
 	@echo "================================================="
 
-# -----------------------------------------------------------------------------
-# 5.  PERSIAPAN DIREKTORI
-# -----------------------------------------------------------------------------
 .PHONY: prepare
-prepare:
-	@mkdir -p $(BUILD_DIR) $(ISO_DIR) $(EFI_DIR) $(BIOS_DIR) $(KERNEL_BUILD) $(BOOT_BUILD)
+prepare: $(BOOT_BUILD) $(KERNEL_BUILD) $(ISO_DIR) $(EFI_DIR) $(BIOS_DIR)
 
-# -----------------------------------------------------------------------------
-# 6.  MEMBANGUN BOOTLOADER (UEFI + BIOS)
-# -----------------------------------------------------------------------------
-BOOTLOADER_OBJS := $(BOOT_BUILD)/crt0-efi-x86_64.o $(BOOT_BUILD)/main.o
+# Prefer the distro GNU-EFI CRT0.  This is important: the firmware-facing
+# startup object is ABI-sensitive and the copy shipped by GNU-EFI is the
+# reference implementation used by the installed libgnuefi.a.  We keep the
+# project copy only as a fallback for machines without the distro object.
+CRT0_EFI_OBJ := $(shell find /usr/lib /usr/lib64 /usr/lib/x86_64-linux-gnu -name 'crt0-efi-x86_64.o' 2>/dev/null | head -1)
+ifeq ($(strip $(CRT0_EFI_OBJ)),)
+CRT0_EFI_OBJ := $(BOOT_BUILD)/crt0-efi-x86_64.o
+endif
+
+BOOTLOADER_OBJS := $(BOOT_BUILD)/main.o
 BOOTLOADER_SO   := $(BOOT_BUILD)/bootloader.so
 BOOTLOADER_EFI  := $(EFI_DIR)/BOOTX64.EFI
 MBR_BIN         := $(BIOS_DIR)/mbr.bin
 
-# 6a. UEFI bootloader
-$(BOOT_BUILD)/crt0-efi-x86_64.o: uefi/crt0-efi-x86_64.S
+$(BOOT_BUILD)/crt0-efi-x86_64.o: uefi/crt0-efi-x86_64.S | $(BOOT_BUILD)
 	$(AS) $(ASFLAGS) $< -o $@
 
-$(BOOT_BUILD)/main.o: uefi/main.c
+$(BOOT_BUILD)/main.o: uefi/main.c | $(BOOT_BUILD)
 	$(CC) $(CFLAGS_UEFI) -c $< -o $@
 
-$(BOOTLOADER_SO): $(BOOTLOADER_OBJS)
-	$(LD) $(LDFLAGS_UEFI) $^ $(LIBS_UEFI) -o $@
+$(BOOTLOADER_SO): $(BOOTLOADER_OBJS) $(CRT0_EFI_OBJ)
+	$(LD) $(LDFLAGS_UEFI) $(CRT0_EFI_OBJ) $(BOOTLOADER_OBJS) $(LIBS_UEFI) -o $@
 
-$(BOOTLOADER_EFI): $(BOOTLOADER_SO)
-	$(OBJCOPY) -j .text -j .sdata -j .data -j .dynamic -j .dynsym \
-                   -j .rel -j .rela -j .reloc --target=efi-app-x86_64 $< $@
+$(BOOTLOADER_EFI): $(BOOTLOADER_SO) | $(EFI_DIR)
+	$(OBJCOPY) -j .text -j .sdata -j .data -j .rodata -j .dynamic -j .dynsym \
+                   -j .rel -j .rela -j .rel.* -j .rela.* -j .reloc \
+                   --output-target=efi-app-x86_64 --subsystem=10 $< $@
+	@file $@ | grep -Eiq 'PE32\+.*x86-64|PE32\+ executable' || { echo "ERROR: BOOTX64.EFI bukan PE32+ x86-64 yang valid"; file $@; exit 1; }
+	@objdump -p $@ 2>/dev/null | grep -Eq 'Subsystem[[:space:]]+0000000a|Subsystem[[:space:]]+10' || { echo "ERROR: BOOTX64.EFI bukan UEFI application subsystem"; objdump -p $@ | head -40; exit 1; }
 
-# 6b. BIOS MBR
-$(BOOT_BUILD)/boot.o: bios/boot.S
+$(BOOT_BUILD)/boot.o: bios/boot.S | $(BOOT_BUILD)
 	$(AS) -c $< -o $@
 
-$(MBR_BIN): $(BOOT_BUILD)/boot.o
+$(MBR_BIN): $(BOOT_BUILD)/boot.o | $(BIOS_DIR)
 	$(LD) -Ttext 0x7C00 --oformat binary $< -o $@
 
 .PHONY: build-bootloader
 build-bootloader: $(BOOTLOADER_EFI) $(MBR_BIN)
 
-# -----------------------------------------------------------------------------
-# 7.  MEMBANGUN KERNEL (dengan otomatisasi dan dependency)
-# -----------------------------------------------------------------------------
 KERNEL_SRC_DIR  := $(ROOT_DIR)/kernel
-
-# Kumpulkan semua source (C, .S, .asm)
 KERNEL_C_SRCS   := $(shell find $(KERNEL_SRC_DIR) -type f -name '*.c')
 KERNEL_S_SRCS   := $(shell find $(KERNEL_SRC_DIR) -type f -name '*.S')
-KERNEL_ASM_SRCS := $(shell find $(KERNEL_SRC_DIR) -type f -name '*.asm')
-
-# Objek yang dihasilkan
+KERNEL_ASM_SRCS := $(filter-out $(KERNEL_SRC_DIR)/arch/ap_trampoline.asm,$(shell find $(KERNEL_SRC_DIR) -type f -name '*.asm'))
 KERNEL_C_OBJS   := $(patsubst $(KERNEL_SRC_DIR)/%.c, $(KERNEL_BUILD)/%.o, $(KERNEL_C_SRCS))
 KERNEL_S_OBJS   := $(patsubst $(KERNEL_SRC_DIR)/%.S, $(KERNEL_BUILD)/%.o, $(KERNEL_S_SRCS))
 KERNEL_ASM_OBJS := $(patsubst $(KERNEL_SRC_DIR)/%.asm, $(KERNEL_BUILD)/%.o, $(KERNEL_ASM_SRCS))
-
-KERNEL_OBJS     := $(KERNEL_C_OBJS) $(KERNEL_S_OBJS) $(KERNEL_ASM_OBJS)
+SMP_TRAMP_BIN := $(KERNEL_BUILD)/ap_trampoline.bin
+SMP_TRAMP_OBJ := $(KERNEL_BUILD)/ap_trampoline_blob.o
+KERNEL_OBJS     := $(KERNEL_C_OBJS) $(KERNEL_S_OBJS) $(KERNEL_ASM_OBJS) $(SMP_TRAMP_OBJ)
 KERNEL_ELF      := $(KERNEL_BUILD)/kernel.elf
 
-# Aturan kompilasi C (dengan dependency otomatis)
-$(KERNEL_BUILD)/%.o: $(KERNEL_SRC_DIR)/%.c
+$(KERNEL_BUILD)/%.o: $(KERNEL_SRC_DIR)/%.c | $(KERNEL_BUILD)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS_KERNEL) -c $< -o $@
 
-# Aturan kompilasi assembler (preprocessed, .S)
-$(KERNEL_BUILD)/%.o: $(KERNEL_SRC_DIR)/%.S
+$(KERNEL_BUILD)/%.o: $(KERNEL_SRC_DIR)/%.S | $(KERNEL_BUILD)
 	@mkdir -p $(dir $@)
 	$(AS) -c $< -o $@
 
-# Aturan kompilasi assembly murni (.asm) dengan NASM
-$(KERNEL_BUILD)/%.o: $(KERNEL_SRC_DIR)/%.asm
+$(KERNEL_BUILD)/%.o: $(KERNEL_SRC_DIR)/%.asm | $(KERNEL_BUILD)
 	@mkdir -p $(dir $@)
 	$(NASM) $(NASMFLAGS) $< -o $@
 
-# Link kernel
+$(SMP_TRAMP_BIN): $(KERNEL_SRC_DIR)/arch/ap_trampoline.asm | $(KERNEL_BUILD)
+	$(NASM) -f bin $< -o $@
+
+$(SMP_TRAMP_OBJ): $(SMP_TRAMP_BIN) | $(KERNEL_BUILD)
+	$(OBJCOPY) -I binary -O elf64-x86-64 -B i386 \
+		--rename-section .data=.rodata,alloc,load,readonly,data,contents \
+		--redefine-sym _binary____build_kernel_ap_trampoline_bin_start=_binary_kernel_arch_ap_trampoline_bin_start \
+		--redefine-sym _binary____build_kernel_ap_trampoline_bin_end=_binary_kernel_arch_ap_trampoline_bin_end \
+		--redefine-sym _binary____build_kernel_ap_trampoline_bin_size=_binary_kernel_arch_ap_trampoline_bin_size \
+		$< $@
+
 $(KERNEL_ELF): $(KERNEL_OBJS)
 	$(LD) $(LDFLAGS_KERNEL) $^ -o $@
 
-# Sertakan file dependency (.d) yang dihasilkan oleh -MMD -MP (hanya untuk C)
 -include $(KERNEL_C_OBJS:.o=.d)
 
 .PHONY: build-kernel
 build-kernel: $(KERNEL_ELF)
 
-# -----------------------------------------------------------------------------
-# 8.  MEMBUAT ISO BOOTABLE (hybrid UEFI+BIOS)
-# -----------------------------------------------------------------------------
 ISO_FILE := $(BUILD_DIR)/trinityx.iso
 
-# Salin kernel ke dalam ISO
-$(ISO_DIR)/boot/kernel.elf: $(KERNEL_ELF)
+$(ISO_DIR)/boot/kernel.elf: $(KERNEL_ELF) | $(ISO_DIR)
 	@mkdir -p $(dir $@)
 	cp $< $@
 
 EFI_BOOT_IMAGE := $(BOOT_BUILD)/efiboot.img
 ISO_EFI_IMAGE  := $(BIOS_DIR)/efiboot.img
 
-$(EFI_BOOT_IMAGE): $(BOOTLOADER_EFI) $(KERNEL_ELF)
+$(EFI_BOOT_IMAGE): $(BOOTLOADER_EFI) $(KERNEL_ELF) | $(BOOT_BUILD)
 	rm -f $@
 	truncate -s 64M $@
 	mformat -i $@ -F -v TRINITYX ::
@@ -219,23 +189,10 @@ $(EFI_BOOT_IMAGE): $(BOOTLOADER_EFI) $(KERNEL_ELF)
 	mcopy -i $@ $(BOOTLOADER_EFI) ::/EFI/BOOT/BOOTX64.EFI
 	mcopy -i $@ $(KERNEL_ELF) ::/boot/kernel.elf
 
-$(ISO_EFI_IMAGE): $(EFI_BOOT_IMAGE)
+$(ISO_EFI_IMAGE): $(EFI_BOOT_IMAGE) | $(BIOS_DIR)
 	cp $< $@
 
-# Buat ISO dengan xorriso (menggunakan isohdpfx yang ditemukan)
-#
-# PERBAIKAN PENTING: sebelumnya perintah ini hanya berisi
-# "-eltorito-alt-boot -e EFI/BOOT/BOOTX64.EFI ...", yaitu entri ALTERNATE
-# (UEFI) TANPA entri PRIMER (BIOS via -b) sebelumnya. "-eltorito-alt-boot"
-# secara semantik mendeklarasikan boot entry TAMBAHAN setelah entri utama;
-# tanpa entri utama, boot catalog yang dihasilkan cacat dan firmware (OVMF
-# maupun BIOS asli) gagal mem-boot ISO ini sama sekali (diverifikasi: OVMF
-# menghasilkan "BdsDxe: failed to load ... Not Found" lalu jatuh ke PXE).
-# mbr.bin (boot sektor BIOS) juga sudah disalin ke ISO tapi tidak pernah
-# didaftarkan sebagai boot image apapun. Sekarang -b mendaftarkan mbr.bin
-# sebagai entri BIOS primer (no-emulation, memuat boot.S di 0x7C00), baru
-# kemudian -eltorito-alt-boot mendaftarkan image FAT32 ESP sebagai entri UEFI.
-$(ISO_FILE): $(BOOTLOADER_EFI) $(MBR_BIN) $(ISO_DIR)/boot/kernel.elf $(ISO_EFI_IMAGE)
+$(ISO_FILE): $(BOOTLOADER_EFI) $(MBR_BIN) $(ISO_DIR)/boot/kernel.elf $(ISO_EFI_IMAGE) | $(ISO_DIR)
 	xorriso -as mkisofs \
                 -isohybrid-mbr $(ISOHDPFX) \
                 -b boot/mbr.bin -no-emul-boot -boot-load-size 4 -boot-info-table \
@@ -246,55 +203,48 @@ $(ISO_FILE): $(BOOTLOADER_EFI) $(MBR_BIN) $(ISO_DIR)/boot/kernel.elf $(ISO_EFI_I
 .PHONY: create-iso
 create-iso: $(ISO_FILE)
 
-# -----------------------------------------------------------------------------
-# 9.  TARGET MENJALANKAN DI QEMU
-# -----------------------------------------------------------------------------
 .PHONY: run
-run: $(ISO_FILE)
+run: prepare $(ISO_FILE)
 	@if [ ! -f "$(OVMF_PATH)" ]; then \
                 echo "ERROR: File OVMF tidak ditemukan di $(OVMF_PATH)."; \
-                echo "Coba install ovmf atau atur variabel OVMF_PATH."; \
+                echo "Coba install edk2-ovmf: sudo pacman -S edk2-ovmf"; \
                 exit 1; \
         fi
+	@if [ ! -f /tmp/OVMF_VARS.4m.fd ]; then \
+                cp /usr/share/edk2/x64/OVMF_VARS.4m.fd /tmp/OVMF_VARS.4m.fd; \
+        fi
 	qemu-system-x86_64 \
-                -bios $(OVMF_PATH) \
+                -drive if=pflash,format=raw,readonly=on,file=$(OVMF_PATH) \
+                -drive if=pflash,format=raw,file=/tmp/OVMF_VARS.4m.fd \
                 -cdrom $(ISO_FILE) \
                 -m 2G \
                 -smp 2
 
-# -----------------------------------------------------------------------------
-# 10. TARGET DEBUG (QEMU + GDB)
-# -----------------------------------------------------------------------------
 .PHONY: debug
-debug: $(ISO_FILE)
+debug: prepare $(ISO_FILE)
 	@if [ ! -f "$(OVMF_PATH)" ]; then \
                 echo "ERROR: File OVMF tidak ditemukan di $(OVMF_PATH)."; \
                 exit 1; \
+        fi
+	@if [ ! -f /tmp/OVMF_VARS.4m.fd ]; then \
+                cp /usr/share/edk2/x64/OVMF_VARS.4m.fd /tmp/OVMF_VARS.4m.fd; \
         fi
 	qemu-system-x86_64 \
                 -s -S \
-                -bios $(OVMF_PATH) \
+                -drive if=pflash,format=raw,readonly=on,file=$(OVMF_PATH) \
+                -drive if=pflash,format=raw,file=/tmp/OVMF_VARS.4m.fd \
                 -cdrom $(ISO_FILE) \
                 -m 2G \
                 -smp 2
 
-# -----------------------------------------------------------------------------
-# 11. TARGET MEMBUAT ISO SAJA
-# -----------------------------------------------------------------------------
 .PHONY: iso
 iso: $(ISO_FILE)
 
-# -----------------------------------------------------------------------------
-# 12. BERSIH-BERSIH
-# -----------------------------------------------------------------------------
 .PHONY: clean
 clean:
 	rm -rf $(BUILD_DIR)
 	rm -f compile_commands.json
 
-# -----------------------------------------------------------------------------
-# 13. LAPORAN (opsional)
-# -----------------------------------------------------------------------------
 .PHONY: report
 report:
 	@echo "Kompilasi berhasil. File ISO: $(ISO_FILE)"

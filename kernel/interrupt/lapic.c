@@ -9,6 +9,13 @@
 #define LAPIC_REG_ID          0x020
 #define LAPIC_REG_SPURIOUS    0x0F0
 #define LAPIC_REG_EOI         0x0B0
+#define LAPIC_REG_ICR_LOW     0x300
+#define LAPIC_REG_ICR_HIGH    0x310
+#define LAPIC_ICR_DELIVERY_STATUS (1U << 12)
+#define LAPIC_ICR_LEVEL_ASSERT    (1U << 14)
+#define LAPIC_ICR_TRIGGER_LEVEL   (1U << 15)
+#define LAPIC_ICR_INIT            (5U << 8)
+#define LAPIC_ICR_STARTUP         (6U << 8)
 
 static volatile uint32_t *g_lapic = NULL;
 
@@ -44,3 +51,40 @@ bool lapic_init(void) {
 
 uint32_t lapic_get_id(void) { return g_lapic ? (lapic_read(LAPIC_REG_ID) >> 24) : 0; }
 void lapic_send_eoi(void) { if (g_lapic) lapic_write(LAPIC_REG_EOI, 0); }
+
+static bool lapic_wait_icr_idle(void) {
+    if (!g_lapic) return false;
+    for (uint32_t i = 0; i < 1000000U; i++) {
+        if (!(lapic_read(LAPIC_REG_ICR_LOW) & LAPIC_ICR_DELIVERY_STATUS)) return true;
+        __asm__ __volatile__("pause");
+    }
+    return false;
+}
+
+static void lapic_delay_us(uint32_t us) {
+    /* Deliberately conservative busy wait; AP startup is one-time boot code. */
+    for (uint64_t i = 0; i < (uint64_t)us * 500ULL; i++) __asm__ __volatile__("pause");
+}
+
+bool lapic_send_init(uint32_t apic_id) {
+    if (!g_lapic || apic_id > 255U) return false;
+    if (!lapic_wait_icr_idle()) return false;
+    lapic_write(LAPIC_REG_ICR_HIGH, apic_id << 24);
+    lapic_write(LAPIC_REG_ICR_LOW, LAPIC_ICR_INIT | LAPIC_ICR_LEVEL_ASSERT | LAPIC_ICR_TRIGGER_LEVEL);
+    if (!lapic_wait_icr_idle()) return false;
+    lapic_delay_us(10000);
+    /* Deassert INIT level after the required assertion interval. */
+    lapic_write(LAPIC_REG_ICR_HIGH, apic_id << 24);
+    lapic_write(LAPIC_REG_ICR_LOW, LAPIC_ICR_INIT | LAPIC_ICR_TRIGGER_LEVEL);
+    return lapic_wait_icr_idle();
+}
+
+bool lapic_send_sipi(uint32_t apic_id, uint8_t vector) {
+    if (!g_lapic || apic_id > 255U || vector == 0) return false;
+    if (!lapic_wait_icr_idle()) return false;
+    lapic_write(LAPIC_REG_ICR_HIGH, apic_id << 24);
+    lapic_write(LAPIC_REG_ICR_LOW, LAPIC_ICR_STARTUP | vector);
+    if (!lapic_wait_icr_idle()) return false;
+    lapic_delay_us(200);
+    return true;
+}

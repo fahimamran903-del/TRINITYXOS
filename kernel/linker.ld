@@ -26,6 +26,14 @@ KERNEL_VMA = 0xffffffff80000000;
  * ELF lain dan aman diabaikan oleh loader kita.
  */
 
+PHDRS
+{
+    text   PT_LOAD FLAGS(5);  /* R+X */
+    rodata PT_LOAD FLAGS(4);  /* R   */
+    data   PT_LOAD FLAGS(6);  /* R+W */
+    bss    PT_LOAD FLAGS(6);  /* R+W */
+}
+
 SECTIONS
 {
     /* ================================================================
@@ -47,26 +55,28 @@ SECTIONS
         /* Tempatkan kode entry point paling awal */
         KEEP(*(.text.boot))
         *(.text .text.*)
-    }
+    } :text
     _text_end = .;
 
     /*
      * SECTION .rodata : konstanta dan data baca-saja
      */
+    . = ALIGN(0x200000);
     .rodata : AT(ADDR(.rodata) - KERNEL_VMA + 0x100000)
     {
         *(.rodata .rodata.*)
-    }
+    } :rodata
     _rodata_end = .;
 
     /*
      * SECTION .data : data terinisialisasi
      */
+    . = ALIGN(0x200000);
     .data : AT(ADDR(.data) - KERNEL_VMA + 0x100000)
     {
         *(.data .data.*)
         *(.sdata .sdata.*)
-    }
+    } :data
     _data_end = .;
 
     /*
@@ -74,12 +84,13 @@ SECTIONS
      * Perhatikan bahwa BSS tidak dimuat dari file, jadi tidak perlu AT.
      * Tapi kita tetap berikan alamat fisik agar bootloader tahu.
      */
+    . = ALIGN(0x200000);
     .bss (NOLOAD) : AT(ADDR(.bss) - KERNEL_VMA + 0x100000)
     {
         *(COMMON)
         *(.bss .bss.*)
         *(.sbss .sbss.*)
-    }
+    } :bss
     _bss_end = .;
 
     /* Batas akhir kernel (digunakan bootloader) */
@@ -99,6 +110,7 @@ SECTIONS
 }
 
 /* Simbol-simbol tambahan yang berguna untuk kernel runtime */
-PROVIDE(_kernel_size = _kernel_end - _kernel_start);
-PROVIDE(_bss_start = ADDR(.bss));
-PROVIDE(_bss_size = _bss_end - _bss_start);
+_kernel_size = _kernel_end - _kernel_start;
+_bss_start = ADDR(.bss);
+_bss_end = ADDR(.bss) + SIZEOF(.bss);
+_bss_size = SIZEOF(.bss);

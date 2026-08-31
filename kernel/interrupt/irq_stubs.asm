@@ -79,15 +79,14 @@ irq_common_stub:
 
     mov rdx, [rsp + 15*8]      ; simpan IRQ_NUM sebelum slot ditimpa
 
-    ; Geser 15 GPR dari alamat tinggi ke rendah agar aman saat area overlap.
-    ; Setelah ini rsp+8 menunjuk frame process_stack_frame_t yang kontigu.
-%assign i 14
-%rep 15
-    mov rax, [rsp + i*8]
-    mov [rsp + (i+1)*8], rax
-%assign i i-1
-%endrep
-    add rsp, 8
+    ; Hapus SATU slot IRQ tanpa menggeser blok GPR.
+    ; Layout awal: [r15..rax][IRQ][RIP][CS][RFLAGS][RSP][SS]
+    ; Layout yang dibutuhkan scheduler: [r15..rax][RIP][CS][RFLAGS][RSP][SS]
+    ; Cukup pindahkan RIP ke slot IRQ, lalu buang slot paling bawah.
+    ; Jangan menggeser blok GPR: jika digeser, r15 akan hilang dari frame.
+    mov rax, [rsp + 16*8]      ; hardware RIP
+    mov [rsp + 15*8], rax      ; timpa slot IRQ dengan RIP
+    add rsp, 8                 ; sekarang rsp menunjuk process_stack_frame_t
 
     mov rdi, rdx               ; argumen 1 = IRQ_NUM
     mov rsi, rsp               ; argumen 2 = process_stack_frame_t*

@@ -19,6 +19,10 @@
 #include "ipc/message_queue.h"
 #include "ipc/socket.h"
 #include "include/gdt.h"
+#include "include/cpu.h"
+#include "include/smp.h"
+#include "include/capability.h"
+#include "memory/buddy.h"
 #include "syscall/syscall.h"
 #include "user/user_demo.h"
 #include "shell/shell.h"
@@ -168,16 +172,27 @@ void __attribute__((sysv_abi)) kernel_main(TRINITYX_BOOT_PARAMETERS *BootParams)
         panic("Memory Manager self-test GAGAL — heap allocator tidak stabil.");
     }
 
-    serial_puts("TrinityX kernel: Memory Manager siap, menginisialisasi IDT...\n");
+    serial_puts("TrinityX kernel: Memory Manager siap, menginisialisasi CPU/GDT/IDT...\n");
 
-    idt_init();
-    serial_puts("TrinityX kernel: IDT siap, menginisialisasi GDT/TSS + proteksi memori...\n");
+    /* Discover CPU capabilities before touching EFER.NXE.  This also gives
+     * the SMP layer the BSP APIC ID before any secondary CPU is started. */
+    cpu_init();
+    cpu_print_features();
 
-    /* TAMBAHAN (Tahap 1): GDT permanen (kernel+user segments+TSS) — WAJIB
-     * sebelum proses Ring3 manapun bisa dibuat. mmu_enable_protection()
-     * menyalakan CR0.WP + EFER.NXE (Memory Protection dasar). */
+    /* GDT/TSS must be loaded BEFORE the IDT gates that use IST.  Otherwise a
+     * fault in this small early window could select an uninitialized TSS. */
     gdt_init();
-    mmu_enable_protection();
+    if (!mmu_enable_protection()) {
+        panic("CPU tidak mendukung NX; W^X wajib untuk kernel ini.");
+    }
+    idt_init();
+
+    if (!buddy_self_test()) panic("Buddy allocator self-test GAGAL.");
+    serial_puts("Buddy Allocator Stable\n");
+
+    if (!cap_self_test()) panic("Capability self-test GAGAL.");
+    serial_puts("Capability Security Stable\n");
+
     syscall_init();
 
     process_init();
@@ -234,6 +249,17 @@ void __attribute__((sysv_abi)) kernel_main(TRINITYX_BOOT_PARAMETERS *BootParams)
     power_init(BootParams->AcpiRsdp);
     lapic_init();
     ioapic_init();
+
+    /* SMP bring-up: ACPI MADT supplies the authoritative APIC topology.
+     * APs are started only after permanent GDT/IDT, paging and LAPIC are
+     * ready. Each AP currently enters a safe interrupt-disabled idle loop;
+     * scheduler migration/TLB shootdown is a separate phase. */
+    smp_init(BootParams);
+    smp_print_info();
+    if (smp_info()->multiprocessor_capable) {
+        (void)smp_boot_aps();
+        smp_print_info();
+    }
 
     driver_ops_t ata_ops = {0};
     ata_ops.start = drv_ata_start;

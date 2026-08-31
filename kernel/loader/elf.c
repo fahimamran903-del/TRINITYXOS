@@ -22,6 +22,16 @@
 #define PF_W 0x2
 #define PF_R 0x4
 
+#ifndef EM_X86_64
+#define EM_X86_64 62
+#endif
+#ifndef USER_ADDR_MIN
+#define USER_ADDR_MIN 0x0000008000000000ULL
+#endif
+#ifndef USER_ADDR_MAX
+#define USER_ADDR_MAX 0x00007FFFFFFFFFFFULL
+#endif
+
 typedef struct {
     uint8_t  e_ident[EI_NIDENT];
     uint16_t e_type, e_machine;
@@ -60,24 +70,68 @@ static uint64_t elf_flags_to_page_flags(uint32_t p_flags) {
 }
 
 bool elf_load(pcb_t *pcb, const uint8_t *data, uint64_t size, uint64_t *entry_out) {
-    if (!pcb || !data || size < sizeof(elf64_ehdr_t)) return false;
+    if (!pcb || !data || !entry_out || size < sizeof(elf64_ehdr_t)) return false;
     const elf64_ehdr_t *eh = (const elf64_ehdr_t*)data;
 
-    if (eh->e_ident[0] != 0x7F || eh->e_ident[1] != 'E' || eh->e_ident[2] != 'L' || eh->e_ident[3] != 'F') {
+    /* Jangan hanya mengandalkan caller melakukan elf_validate().  elf_load()
+     * juga merupakan API publik internal dan sebelumnya langsung
+     * mendereference program-header table tanpa memastikan tabel itu berada
+     * di dalam buffer.  ELF yang rusak bisa membuat kernel membaca melewati
+     * buffer dan bahkan menghitung ukuran/range dengan overflow. */
+    if (eh->e_ident[0] != 0x7F || eh->e_ident[1] != 'E' ||
+        eh->e_ident[2] != 'L' || eh->e_ident[3] != 'F') {
         serial_puts("[elf] bukan file ELF\n"); return false;
     }
-    if (eh->e_ident[4] != 2) { serial_puts("[elf] bukan ELF64\n"); return false; }
-    if (eh->e_type != 2) { serial_puts("[elf] bukan executable (ET_EXEC)\n"); return false; }
+    if (eh->e_ident[4] != 2 || eh->e_ident[5] != 1) {
+        serial_puts("[elf] ELF bukan 64-bit little-endian\n"); return false;
+    }
+    if (eh->e_type != 2 || eh->e_machine != EM_X86_64) {
+        serial_puts("[elf] executable bukan ET_EXEC x86_64\n"); return false;
+    }
+    if (eh->e_ehsize < sizeof(elf64_ehdr_t) || eh->e_phentsize < sizeof(elf64_phdr_t) ||
+        eh->e_phnum == 0 || eh->e_phoff >= size) {
+        serial_puts("[elf] header/program-header tidak valid\n"); return false;
+    }
+    uint64_t ph_total = (uint64_t)eh->e_phnum * (uint64_t)eh->e_phentsize;
+    if (ph_total > size - eh->e_phoff) {
+        serial_puts("[elf] program-header table di luar buffer\n"); return false;
+    }
 
     const elf64_phdr_t *ph = (const elf64_phdr_t*)(data + eh->e_phoff);
     uint64_t image_end = 0;
-    for (int i = 0; i < eh->e_phnum; i++) {
+    bool entry_in_exec = false;
+    for (uint16_t i = 0; i < eh->e_phnum; i++) {
         if (ph[i].p_type != PT_LOAD) continue;
 
+        /* Semua operasi range dilakukan dengan subtraction checks agar ELF
+         * yang sengaja dibuat overflow tidak bisa membypass validasi. */
+        if (ph[i].p_memsz < ph[i].p_filesz) {
+            serial_puts("[elf] p_memsz < p_filesz\n"); return false;
+        }
+        if (ph[i].p_offset > size || ph[i].p_filesz > size - ph[i].p_offset) {
+            serial_puts("[elf] segment file range di luar buffer\n"); return false;
+        }
+        if (ph[i].p_vaddr < USER_ADDR_MIN || ph[i].p_vaddr > USER_ADDR_MAX) {
+            serial_puts("[elf] segment berada di luar user address space\n"); return false;
+        }
+        if (ph[i].p_memsz == 0) continue;
+        if (ph[i].p_memsz - 1 > USER_ADDR_MAX - ph[i].p_vaddr) {
+            serial_puts("[elf] segment melampaui user address space\n"); return false;
+        }
+
         uint64_t vaddr_start = ph[i].p_vaddr & ~0xFFFULL;
-        uint64_t vaddr_end = (ph[i].p_vaddr + ph[i].p_memsz + 0xFFF) & ~0xFFFULL;
+        uint64_t mem_end = ph[i].p_vaddr + ph[i].p_memsz;
+        uint64_t vaddr_end = (mem_end + 0xFFFULL) & ~0xFFFULL;
+        if (vaddr_end < mem_end || vaddr_end < vaddr_start) {
+            serial_puts("[elf] overflow alamat segment\n"); return false;
+        }
         uint64_t num_pages = (vaddr_end - vaddr_start) / PAGE_SIZE;
         if (vaddr_end > image_end) image_end = vaddr_end;
+
+        if ((ph[i].p_flags & PF_X) && eh->e_entry >= ph[i].p_vaddr &&
+            eh->e_entry - ph[i].p_vaddr < ph[i].p_memsz) {
+            entry_in_exec = true;
+        }
 
         /* G.3: hitung page flags dari ELF p_flags, BUKAN hardcoded true (RW) */
         uint64_t page_flags = elf_flags_to_page_flags(ph[i].p_flags);
@@ -100,10 +154,21 @@ bool elf_load(pcb_t *pcb, const uint8_t *data, uint64_t size, uint64_t *entry_ou
                 memcpy((uint8_t*)phys + page_off, data + file_off, copy_end - copy_start);
             }
 
-            /* G.3: gunakan page_flags dari ELF, bukan hardcoded RW+USER */
-            uint64_t map_flags = page_flags;
-            mmu_map_page(pcb->page_table_physical, page_vaddr, (uint64_t)phys, map_flags);
+            if (mmu_map_page(pcb->page_table_physical, page_vaddr,
+                             (uint64_t)phys, page_flags) != 0) {
+                /* Page belum masuk page table, jadi harus dibebaskan di sini.
+                 * Page-page yang sudah berhasil dipetakan tetap akan dibersihkan
+                 * oleh process_terminate()/mmu_clear_user_space() di caller. */
+                pfa_free_page(phys);
+                serial_puts("[elf] gagal memetakan segment\n");
+                return false;
+            }
         }
+    }
+
+    if (!entry_in_exec) {
+        serial_puts("[elf] entry point bukan bagian segment executable\n");
+        return false;
     }
 
     *entry_out = eh->e_entry;
@@ -128,9 +193,6 @@ bool elf_load(pcb_t *pcb, const uint8_t *data, uint64_t size, uint64_t *entry_ou
  * space sebelum gagal -> korupsi parsial.
  *
  * Lihat kernel/syscall/syscall.c catatan B5 FIX. */
-#ifndef EM_X86_64
-#define EM_X86_64 62
-#endif
 #ifndef ET_EXEC
 #define ET_EXEC   2
 #endif

@@ -11,6 +11,7 @@
 #include "../loader/elf.h"
 #include "../ipc/pipe_vfs.h"
 #include "../memory/paging.h"
+extern void schedule(uint64_t *stack_ptr);
 #include <stddef.h>
 
 /* Base tetap region anonymous mmap per-proses; lihat elf.c (user_mmap_next
@@ -21,21 +22,12 @@
 typedef int64_t (*syscall_fn)(uint64_t a1, uint64_t a2, uint64_t a3);
 static syscall_fn g_syscall_table[SYSCALL_MAX] = {0};
 
-static int64_t sys_exit(uint64_t code, uint64_t a2, uint64_t a3) {
-    (void)a2; (void)a3;
-    serial_puts("[syscall] SYS_EXIT code="); serial_put_uint64(code); serial_puts("\n");
-    process_exit((int)code);
-
-    /* process_exit() cuma menandai proses TERMINATING — ring3 masih bisa
-     * lanjut jalan sesaat sampai timer berikutnya nge-preempt (bahaya
-     * kalau program user lupa loop-halt setelah exit, kayak yang kejadian
-     * pas nulis test fork() -> ikut ngerjain kode SETELAH exit sampai
-     * nabrak data section). Paksa reschedule SEKARANG lewat interrupt
-     * software yang sama persis dipakai timer (vector 0x20), biar exit()
-     * dijamin gak pernah balik ke ring3 sama sekali. */
-    __asm__ __volatile__("int $0x20");
-
-    return 0; /* gak akan pernah sampai sini */
+static int64_t sys_exit_frame(process_stack_frame_t *frame) {
+    pcb_t *proc = get_current_process();
+    if (!proc) return -EINVAL;
+    process_exit((int)frame->rdi);
+    schedule((uint64_t*)frame);
+    __builtin_unreachable();
 }
 
 /* G.2: sys_write sekarang memvalidasi pointer user sebelum dereference.
@@ -141,6 +133,8 @@ static int64_t sys_fork(process_stack_frame_t *frame) {
 }
 
 /* G.2: sys_exec — validasi path dari user sebelum dereference. */
+#define MAX_ELF_SIZE (256 * 1024) /* 256KB — cukup untuk binary user awal */
+
 static int64_t sys_exec(process_stack_frame_t *frame) {
     pcb_t *proc = get_current_process();
     if (!proc) return -1;
@@ -164,11 +158,19 @@ static int64_t sys_exec(process_stack_frame_t *frame) {
     int fd = vfs_open(proc, path);
     if (fd < 0) { serial_puts("[syscall] SYS_EXEC: gagal buka file\n"); return -1; }
 
-    static uint8_t elf_buf[65536];
+    /* Alokasi buffer dinamis untuk ELF — bukan static 64KB yang tidak
+     * thread-safe dan bisa terlewat jika ELF > 64KB. */
+    uint8_t *elf_buf = (uint8_t*)kmalloc(MAX_ELF_SIZE);
+    if (!elf_buf) {
+        vfs_close(proc, fd);
+        serial_puts("[syscall] SYS_EXEC: gagal alokasi ELF buffer\n");
+        return -ENOMEM;
+    }
+
     int64_t total = 0, n;
-    while ((n = vfs_read(proc, fd, sizeof(elf_buf) - (uint64_t)total, elf_buf + total)) > 0) {
+    while ((n = vfs_read(proc, fd, MAX_ELF_SIZE - (uint64_t)total, elf_buf + total)) > 0) {
         total += n;
-        if ((uint64_t)total >= sizeof(elf_buf)) break;
+        if ((uint64_t)total >= MAX_ELF_SIZE) break;
     }
     vfs_close(proc, fd);
 
@@ -196,6 +198,7 @@ static int64_t sys_exec(process_stack_frame_t *frame) {
     uint64_t entry;
     if (!elf_validate(elf_buf, (uint64_t)total)) {
         serial_puts("[syscall] SYS_EXEC: ELF header tidak valid\n");
+        kfree(elf_buf);
         return -1;
     }
 
@@ -241,6 +244,9 @@ static int64_t sys_exec(process_stack_frame_t *frame) {
     frame->rsp = user_stack_vaddr + PAGE_SIZE - 16;
     proc->is_user = true;
     proc->user_stack_top = frame->rsp;
+
+    /* Buffer ELF tidak lagi diperlukan setelah segmen di-petakan */
+    kfree(elf_buf);
 
     serial_puts("[syscall] SYS_EXEC: proses PID="); serial_put_uint64(proc->pid);
     serial_puts(" ganti image, entry="); serial_put_uint64(entry); serial_puts("\n");
@@ -444,38 +450,36 @@ static int64_t sys_pipe(uint64_t fds_ptr, uint64_t a2, uint64_t a3) {
     return 0;
 }
 
-static int64_t sys_wait(uint64_t pid, uint64_t status_ptr, uint64_t a3) {
-    (void)a3;
+static int64_t sys_wait_frame(process_stack_frame_t *frame) {
     pcb_t *proc = get_current_process();
-    if (!proc) return -EINVAL;
-    if (status_ptr && !user_access_ok((void*)status_ptr, sizeof(int), true)) {
-        return -EINVAL;
-    }
+    if (!proc) return -ECHILD;
+    uint64_t pid = frame->rdi;
+    uint64_t status_ptr = frame->rsi;
+    if (status_ptr && !user_access_ok((void*)status_ptr, sizeof(int), true)) return -EINVAL;
 
-    while (1) {
+    for (;;) {
         int status = 0;
         int64_t result = process_wait_prepare(proc, (pid_t)pid, &status);
         if (result != 0) {
-            if (result > 0 && status_ptr) {
-                if (copy_to_user((void*)status_ptr, &status, sizeof(status)) != sizeof(status)) {
-                    return -EINVAL;
-                }
-            }
+            if (result > 0 && status_ptr &&
+                copy_to_user((void*)status_ptr, &status, sizeof(status)) != sizeof(status)) return -EINVAL;
             return result;
         }
-        __asm__ __volatile__("int $0x20");
+        /* Blocked parent: switch using the SAME saved syscall frame.  Do not
+         * invoke int 0x20 from ring3; vector 0x20 is intentionally DPL0. */
+        schedule((uint64_t*)frame);
+        /* When this process is made runnable again, schedule() restores this
+         * frame and execution resumes here. */
     }
 }
 
 void syscall_init(void) {
-    g_syscall_table[SYS_EXIT] = sys_exit;
     g_syscall_table[SYS_WRITE] = sys_write;
     g_syscall_table[SYS_READ] = sys_read;
     g_syscall_table[SYS_OPEN] = sys_open;
     g_syscall_table[SYS_CLOSE] = sys_close;
     g_syscall_table[SYS_GETPID] = sys_getpid;
     g_syscall_table[SYS_BRK] = sys_brk;
-    g_syscall_table[SYS_WAIT] = sys_wait;
     g_syscall_table[SYS_MMAP] = sys_mmap;
     g_syscall_table[SYS_STAT] = sys_stat;
     g_syscall_table[SYS_LSEEK] = sys_lseek;
@@ -495,6 +499,8 @@ void syscall_init(void) {
 void syscall_dispatch(process_stack_frame_t *frame) {
     uint64_t num = frame->rax;
 
+    if (num == SYS_EXIT) { (void)sys_exit_frame(frame); __builtin_unreachable(); }
+    if (num == SYS_WAIT) { frame->rax = (uint64_t)sys_wait_frame(frame); return; }
     if (num == SYS_FORK) { frame->rax = (uint64_t)sys_fork(frame); return; }
     if (num == SYS_EXEC) { frame->rax = (uint64_t)sys_exec(frame); return; }
 

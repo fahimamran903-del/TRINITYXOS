@@ -1,6 +1,7 @@
 #include <efi.h>
 #include <efilib.h>
 #include <stdint.h>
+#include <stdbool.h>
 
 /*
  * PERBAIKAN: struct parameter boot sekarang diambil dari header bersama
@@ -38,6 +39,31 @@ static void MemCpy(void *Dest, const void *Src, UINTN Size) {
 static void MemSet(void *Dest, UINT8 Val, UINTN Size) {
     UINT8 *d = (UINT8 *)Dest;
     for (UINTN i = 0; i < Size; i++) d[i] = Val;
+}
+
+/* UEFI-visible fatal diagnostic.  This is used only before ExitBootServices
+ * so that a bad boot image never fails silently back to the firmware menu. */
+static EFI_STATUS BootFail(EFI_SYSTEM_TABLE *SystemTable, EFI_STATUS Status, const CHAR16 *Where) {
+    if (SystemTable && SystemTable->ConOut) {
+        uefi_call_wrapper(SystemTable->ConOut->OutputString, 2,
+                          SystemTable->ConOut, L"\r\n[TRINITY-X BOOT ERROR] ");
+        uefi_call_wrapper(SystemTable->ConOut->OutputString, 2,
+                          SystemTable->ConOut, (CHAR16 *)Where);
+        uefi_call_wrapper(SystemTable->ConOut->OutputString, 2,
+                          SystemTable->ConOut, L"\r\nEFI_STATUS=0x");
+        Print(L"%lx\r\n", (UINT64)Status);
+        uefi_call_wrapper(SystemTable->ConOut->OutputString, 2,
+                          SystemTable->ConOut, L"Press any key to halt...\r\n");
+        if (SystemTable->ConIn) {
+            EFI_INPUT_KEY Key;
+            UINTN Index;
+            uefi_call_wrapper(SystemTable->BootServices->WaitForEvent, 3,
+                              1, &SystemTable->ConIn->WaitForKey, &Index);
+            uefi_call_wrapper(SystemTable->ConIn->ReadKeyStroke, 2,
+                              SystemTable->ConIn, &Key);
+        }
+    }
+    return Status;
 }
 
 /* ========================================================================
@@ -90,38 +116,78 @@ EFI_STATUS InitializeGraphics(EFI_HANDLE ImageHandle __attribute__((unused)), EF
                               TRINITYX_BOOT_PARAMETERS *BootParams) {
     EFI_STATUS Status;
     EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop;
-    UINTN ModeSize;
-    EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *Info;
 
     Status = uefi_call_wrapper(SystemTable->BootServices->LocateProtocol, 3,
                                &G_EfiGraphicsOutputProtocolGuid, NULL, (void **)&Gop);
     if (EFI_ERROR(Status)) return Status;
+    if (!Gop || !Gop->Mode || !Gop->Mode->Info) return EFI_NOT_FOUND;
 
-    UINT32 BestMode = 0;
-    UINT32 MaxResolution = 0;
+    /*
+     * BOOT RELIABILITY RULE:
+     * Do NOT call GOP->SetMode when the current firmware mode is already a
+     * 32-bit RGB/BGR framebuffer.  OVMF and several real firmwares clear or
+     * reinitialize the console when SetMode is called.  The old boot path did
+     * that immediately after printing diagnostics, which made a later EFI
+     * failure look exactly like "DVD -> boot menu again".
+     *
+     * We therefore keep the firmware's current mode whenever it is usable and
+     * only switch modes as a fallback.
+     */
+    EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *Current = Gop->Mode->Info;
+    bool current_supported =
+        (Current->PixelFormat == PixelBlueGreenRedReserved8BitPerColor) ||
+        (Current->PixelFormat == PixelRedGreenBlueReserved8BitPerColor);
 
-    for (UINT32 i = 0; i < Gop->Mode->MaxMode; i++) {
-        Status = uefi_call_wrapper(Gop->QueryMode, 4, Gop, i, &ModeSize, &Info);
-        if (EFI_ERROR(Status)) continue;
+    UINT32 SelectedMode = Gop->Mode->Mode;
 
-        if (Info->PixelFormat == PixelBlueGreenRedReserved8BitPerColor ||
-            Info->PixelFormat == PixelRedGreenBlueReserved8BitPerColor) {
-            UINT32 CurrentResolution = Info->HorizontalResolution * Info->VerticalResolution;
-            if (CurrentResolution > MaxResolution) {
-                MaxResolution = CurrentResolution;
-                BestMode = i;
+    if (!current_supported) {
+        UINTN ModeSize = 0;
+        EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *Info = NULL;
+        UINT32 BestMode = 0;
+        UINT32 MaxResolution = 0;
+
+        for (UINT32 i = 0; i < Gop->Mode->MaxMode; i++) {
+            Status = uefi_call_wrapper(Gop->QueryMode, 4, Gop, i, &ModeSize, &Info);
+            if (EFI_ERROR(Status)) continue;
+
+            if (Info->PixelFormat == PixelBlueGreenRedReserved8BitPerColor ||
+                Info->PixelFormat == PixelRedGreenBlueReserved8BitPerColor) {
+                UINT32 resolution = Info->HorizontalResolution * Info->VerticalResolution;
+                if (resolution > MaxResolution) {
+                    MaxResolution = resolution;
+                    BestMode = i;
+                }
+            }
+
+            if (Info) {
+                uefi_call_wrapper(SystemTable->BootServices->FreePool, 1, Info);
+                Info = NULL;
             }
         }
+
+        if (MaxResolution == 0) return EFI_UNSUPPORTED;
+        SelectedMode = BestMode;
+
+        Status = uefi_call_wrapper(Gop->SetMode, 2, Gop, SelectedMode);
+        if (EFI_ERROR(Status)) return Status;
     }
 
-    Status = uefi_call_wrapper(Gop->SetMode, 2, Gop, BestMode);
-    if (EFI_ERROR(Status)) return Status;
+    Current = Gop->Mode->Info;
+    if (!Current) return EFI_DEVICE_ERROR;
+    if (Current->PixelFormat != PixelBlueGreenRedReserved8BitPerColor &&
+        Current->PixelFormat != PixelRedGreenBlueReserved8BitPerColor) {
+        return EFI_UNSUPPORTED;
+    }
 
-    BootParams->FrameBufferBase      = Gop->Mode->FrameBufferBase;
+    BootParams->FrameBufferBase       = Gop->Mode->FrameBufferBase;
     BootParams->FrameBufferSize      = Gop->Mode->FrameBufferSize;
-    BootParams->HorizontalResolution = Gop->Mode->Info->HorizontalResolution;
-    BootParams->VerticalResolution   = Gop->Mode->Info->VerticalResolution;
-    BootParams->PixelsPerScanLine    = Gop->Mode->Info->PixelsPerScanLine;
+    BootParams->HorizontalResolution  = Current->HorizontalResolution;
+    BootParams->VerticalResolution    = Current->VerticalResolution;
+    BootParams->PixelsPerScanLine     = Current->PixelsPerScanLine;
+
+    Print(L"GOP: %ux%u pitch=%u FB=0x%lx\r\n",
+          Current->HorizontalResolution, Current->VerticalResolution,
+          Current->PixelsPerScanLine, (UINT64)Gop->Mode->FrameBufferBase);
 
     return EFI_SUCCESS;
 }
@@ -307,9 +373,11 @@ static EFI_STATUS LoadKernelFile(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *Syste
          */
         UINTN SegmentPages = ((MemSize + PAGE_SIZE - 1) / PAGE_SIZE) + 1024; // +1024*4KB = 4MB slack (rounding + VAddr offset)
         EFI_PHYSICAL_ADDRESS SegmentPhysical;
+        EFI_PHYSICAL_ADDRESS SegmentMax = IDENTITY_MAP_LIMIT - 1;
         Status = uefi_call_wrapper(SystemTable->BootServices->AllocatePages,
-                                   4, AllocateAnyPages, EfiRuntimeServicesCode,
-                                   SegmentPages, &SegmentPhysical);
+                                   4, AllocateMaxAddress, EfiLoaderData,
+                                   SegmentPages, &SegmentMax);
+        SegmentPhysical = SegmentMax;
         if (EFI_ERROR(Status)) {
             uefi_call_wrapper(SystemTable->BootServices->FreePages, 2, KernelBuffer, TotalPages);
             return Status;
@@ -372,7 +440,12 @@ static EFI_STATUS LoadKernelFile(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *Syste
    ======================================================================== */
 EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
     EFI_STATUS Status;
+    /* First observable marker: proves CRT0 successfully reached efi_main. */
+    uefi_call_wrapper(SystemTable->ConOut->OutputString, 2,
+                      SystemTable->ConOut, L"TRINITY-X UEFI loader entered.\r\n");
     InitializeLib(ImageHandle, SystemTable);
+    Print(L"TRINITY-X UEFI bootloader starting...\r\n");
+    Print(L"EFI CRT0: OK  |  locating GOP...\r\n");
 
     /*
      * Alokasi BootParams di memori runtime (tahan setelah ExitBootServices).
@@ -392,7 +465,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     Status = uefi_call_wrapper(SystemTable->BootServices->AllocatePages,
                                4, AllocateMaxAddress, EfiRuntimeServicesData,
                                BootParamsPages, &BootParamsAddr);
-    if (EFI_ERROR(Status)) return Status;
+    if (EFI_ERROR(Status)) return BootFail(SystemTable, Status, L"boot parameter allocation");
     BootParams = (TRINITYX_BOOT_PARAMETERS *)(UINTN)BootParamsAddr;
     BootParams->Signature = TRINITYX_SIGNATURE;
 
@@ -415,11 +488,13 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
 
     // Inisialisasi grafis
     Status = InitializeGraphics(ImageHandle, SystemTable, BootParams);
-    if (EFI_ERROR(Status)) return Status;
+    if (EFI_ERROR(Status)) return BootFail(SystemTable, Status, L"GOP initialization");
 
     // Setup paging awal (identity + higher-half kosong)
     UINT64 *PML4 = SetupIdentityAndHigherHalfPaging(SystemTable);
-    if (!PML4) return EFI_OUT_OF_RESOURCES;
+    if (!PML4) return BootFail(SystemTable, EFI_OUT_OF_RESOURCES, L"page-table allocation");
+
+    Print(L"Paging prepared. Loading kernel...\r\n");
 
     // Muat kernel dan petakan segmennya
     UINT64 KernelVirtualEntry = 0;
@@ -427,7 +502,9 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     UINT64 KernelSize = 0;
     Status = LoadKernelFile(ImageHandle, SystemTable, PML4,
                             &KernelVirtualEntry, &KernelLowestVAddr, &KernelSize);
-    if (EFI_ERROR(Status)) return Status;
+    if (EFI_ERROR(Status)) return BootFail(SystemTable, Status, L"kernel ELF load");
+
+    Print(L"Kernel ELF loaded. Preparing handoff...\r\n");
 
     // Alokasi stack kernel (di memori runtime)
     // PERBAIKAN: sama seperti BootParams, harus dijamin < 4GB (AllocateMaxAddress)
@@ -438,7 +515,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     Status = uefi_call_wrapper(SystemTable->BootServices->AllocatePages,
                                4, AllocateMaxAddress, EfiRuntimeServicesData,
                                StackPages, &KernelStack);
-    if (EFI_ERROR(Status)) return Status;
+    if (EFI_ERROR(Status)) return BootFail(SystemTable, Status, L"kernel stack allocation");
     UINT64 KernelStackTop = (UINT64)KernelStack + KERNEL_STACK_SIZE;
 
     // Dapatkan memory map
@@ -465,7 +542,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
             Status = uefi_call_wrapper(SystemTable->BootServices->AllocatePages,
                                        4, AllocateMaxAddress, EfiRuntimeServicesData,
                                        MMapPages, &MMapAddr);
-            if (EFI_ERROR(Status)) return Status;
+            if (EFI_ERROR(Status)) return BootFail(SystemTable, Status, L"memory-map allocation");
             MMap = (EFI_MEMORY_DESCRIPTOR *)(UINTN)MMapAddr;
 
             Status = uefi_call_wrapper(SystemTable->BootServices->GetMemoryMap,
@@ -534,7 +611,6 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         : "memory", "rax"
     );
 
-    // Tidak akan sampai sini
-    while (1);
-    return EFI_SUCCESS;
+    /* Defensive: kernel handoff must never return to UEFI. */
+    for (;;) { __asm__ __volatile__("cli; hlt"); }
 }

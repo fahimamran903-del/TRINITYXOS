@@ -33,6 +33,9 @@ static const char g_scancode_ascii_shift[128] = {
 static char g_buf[KBD_BUF_SIZE];
 static volatile uint32_t g_head = 0, g_tail = 0;
 static bool g_shift = false;
+static bool g_extended = false;
+static keyboard_event_handler_t g_handler = 0;
+static bool g_tty_enabled = true;
 
 static void buf_push(char c) {
     uint32_t next = (g_head + 1) % KBD_BUF_SIZE;
@@ -53,19 +56,29 @@ char keyboard_getchar(void) {
 static void keyboard_irq_handler(void) {
     uint8_t sc = inb(KBD_DATA_PORT);
 
+    if (sc == 0xE0) { g_extended = true; return; }
     if (sc == 0x2A || sc == 0x36) { g_shift = true; return; }        // Shift down
     if (sc == 0xAA || sc == 0xB6) { g_shift = false; return; }       // Shift up
-    if (sc & 0x80) return; // key release lainnya, abaikan
+    if (sc & 0x80) { g_extended = false; return; } // key release lainnya, abaikan
 
     if (sc < 128) {
         char c = g_shift ? g_scancode_ascii_shift[sc] : g_scancode_ascii[sc];
-        if (c) buf_push(c);
+        if (c && g_tty_enabled) buf_push(c);
+        if (g_handler) {
+            uint16_t code = g_extended ? (uint16_t)(0x100 | sc) : (uint16_t)sc;
+            g_handler(code, c);
+        }
+        g_extended = false;
     }
 }
+
+void keyboard_set_event_handler(keyboard_event_handler_t handler) { g_handler = handler; }
+void keyboard_set_tty_enabled(bool enabled) { g_tty_enabled = enabled; }
 
 void keyboard_init(void) {
     g_head = g_tail = 0;
     g_shift = false;
+    g_extended = false;
     irq_register_handler(1, keyboard_irq_handler); // IRQ1 = keyboard
     pic_unmask_irq(1);
 }

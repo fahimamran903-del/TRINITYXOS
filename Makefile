@@ -10,7 +10,7 @@
 # yang benar, supaya perilaku build TIDAK berubah sama sekali.
 # =============================================================================
 
-.PHONY: all build test run debug iso clean report check help
+.PHONY: all build test run debug iso clean report check source-check kernel-v3-check help
 
 all: build
 
@@ -28,6 +28,9 @@ debug:
 
 check:
 	$(MAKE) -C boot check
+
+source-check:
+	$(MAKE) -C boot source-check
 
 report:
 	$(MAKE) -C boot report
@@ -83,6 +86,15 @@ test: build
 	else \
 		echo "=== REGRESSION TEST LOLOS ==="; \
 	fi
+
+.PHONY: kernel-v3-check
+kernel-v3-check:
+	$(MAKE) -C boot source-check
+	@test -f kernel/arch/cpu.c && test -f kernel/arch/smp.c
+	@test -f kernel/memory/buddy.c && test -f kernel/security/capability.c
+	@test -f kernel/compat/linux/linux_abi.c && test -f kernel/compat/win32/pe_abi.c
+	@test -f kernel/compat/android/android_abi.c && test -f kernel/compat/darwin/darwin_abi.c
+	@echo "Kernel-v3 structural checks: OK"
 
 help:
 	@echo "TRINITY-X root targets:"
